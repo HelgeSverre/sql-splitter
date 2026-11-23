@@ -70,6 +70,7 @@ jobs:
         with:
           name: cargo-dist-cache
           path: ~/.cargo/bin/dist
+          retention-days: ${{ github.ref_type == 'tag' && 90 || 7 }}
       # sure would be cool if github gave us proper conditionals...
       # so here's a doubly-nested ternary-via-truthiness to try to provide the best possible
       # functionality based on whether this is a pull_request, and whether it's from a fork.
@@ -86,6 +87,7 @@ jobs:
         with:
           name: artifacts-plan-dist-manifest
           path: plan-dist-manifest.json
+          retention-days: ${{ github.ref_type == 'tag' && 90 || 7 }}
 
   # Build and packages all the platform-specific things
   build-local-artifacts:
@@ -164,6 +166,7 @@ jobs:
           path: |
             ${{ steps.cargo-dist.outputs.paths }}
             ${{ env.BUILD_MANIFEST_NAME }}
+          retention-days: ${{ github.ref_type == 'tag' && 90 || 7 }}
 
   # Build and package all the platform-agnostic(ish) things
   build-global-artifacts:
@@ -211,6 +214,7 @@ jobs:
           path: |
             ${{ steps.cargo-dist.outputs.paths }}
             ${{ env.BUILD_MANIFEST_NAME }}
+          retention-days: ${{ github.ref_type == 'tag' && 90 || 7 }}
   # Determines if we should publish/announce
   host:
     needs:
@@ -255,6 +259,7 @@ jobs:
           # Overwrite the previous copy
           name: artifacts-dist-manifest
           path: dist-manifest.json
+          retention-days: ${{ github.ref_type == 'tag' && 90 || 7 }}
       # Create a GitHub Release while uploading all files to it
       - name: "Download GitHub Artifacts"
         uses: actions/download-artifact@v7
