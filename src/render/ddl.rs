@@ -121,6 +121,23 @@ pub(crate) fn render_create_table(
         }
     }
 
+    // SQLite does not support `ALTER TABLE ... ADD FOREIGN KEY`, so foreign
+    // keys must be emitted inline inside `CREATE TABLE (...)`.
+    if to == SqlDialect::Sqlite {
+        for relationship in &table.relationships {
+            clauses.push(format!(
+                "  {}FOREIGN KEY ({}) REFERENCES {} ({})",
+                match &relationship.name {
+                    Some(name) => format!("CONSTRAINT {} ", quote_identifier(to, name)),
+                    None => String::new(),
+                },
+                join_idents(to, &relationship.columns),
+                qualified_table(to, &relationship.referenced_table, mssql_production_style),
+                join_idents(to, &relationship.referenced_columns),
+            ));
+        }
+    }
+
     let _ = writeln!(sql, "CREATE TABLE {quoted_table} (");
     let _ = writeln!(sql, "{}", clauses.join(",\n"));
     if mssql_production_style {
@@ -129,22 +146,23 @@ pub(crate) fn render_create_table(
         let _ = writeln!(sql, ");");
     }
 
-    // Foreign keys are added after the CREATE TABLE (rather than inline) so a
-    // child table can be created before every referenced parent exists in
-    // the output stream and still reference it correctly once all tables in
-    // dependency order have been emitted.
-    for relationship in &table.relationships {
-        let _ = writeln!(
-            sql,
-            "ALTER TABLE {quoted_table} ADD {}FOREIGN KEY ({}) REFERENCES {} ({});",
-            match &relationship.name {
-                Some(name) => format!("CONSTRAINT {} ", quote_identifier(to, name)),
-                None => String::new(),
-            },
-            join_idents(to, &relationship.columns),
-            qualified_table(to, &relationship.referenced_table, mssql_production_style),
-            join_idents(to, &relationship.referenced_columns),
-        );
+    // For non-SQLite dialects, foreign keys are added after CREATE TABLE so a
+    // child table can be created before every referenced parent exists in the
+    // output stream.
+    if to != SqlDialect::Sqlite {
+        for relationship in &table.relationships {
+            let _ = writeln!(
+                sql,
+                "ALTER TABLE {quoted_table} ADD {}FOREIGN KEY ({}) REFERENCES {} ({});",
+                match &relationship.name {
+                    Some(name) => format!("CONSTRAINT {} ", quote_identifier(to, name)),
+                    None => String::new(),
+                },
+                join_idents(to, &relationship.columns),
+                qualified_table(to, &relationship.referenced_table, mssql_production_style),
+                join_idents(to, &relationship.referenced_columns),
+            );
+        }
     }
 
     for index in &table.indexes {
@@ -183,11 +201,18 @@ fn render_column_def(
     if render_inline_unique {
         def.push_str(" UNIQUE");
     }
-    if let Some(default_sql) = &column.default_sql {
-        let _ = write!(def, " DEFAULT {default_sql}");
-    }
-    if column.identity {
-        def.push_str(identity_clause(to));
+    let id_clause = if column.identity {
+        identity_clause(to)
+    } else {
+        ""
+    };
+    // PostgreSQL and MSSQL reject columns that specify both DEFAULT and IDENTITY.
+    if id_clause.is_empty() {
+        if let Some(default_sql) = &column.default_sql {
+            let _ = write!(def, " DEFAULT {default_sql}");
+        }
+    } else {
+        def.push_str(id_clause);
     }
     def
 }

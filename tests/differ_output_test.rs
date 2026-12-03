@@ -269,17 +269,22 @@ fn sql_add_and_drop_column_per_dialect() {
     for d in ALL {
         let out = sql(&r, d);
         let t = q(d, "users");
+        let add_kw = if d == SqlDialect::Mssql {
+            "ADD"
+        } else {
+            "ADD COLUMN"
+        };
         assert_line(&out, "-- Modified table: users");
         assert_line(
             &out,
             &format!(
-                "ALTER TABLE {t} ADD COLUMN {} VARCHAR(255) NOT NULL;",
+                "ALTER TABLE {t} {add_kw} {} VARCHAR(255) NOT NULL;",
                 q(d, "email")
             ),
         );
         assert_line(
             &out,
-            &format!("ALTER TABLE {t} ADD COLUMN {} TEXT;", q(d, "bio")),
+            &format!("ALTER TABLE {t} {add_kw} {} TEXT;", q(d, "bio")),
         );
         assert_line(
             &out,
@@ -368,7 +373,7 @@ fn sql_modify_column_without_type_uses_placeholder() {
     let out = sql(&schema_with(m), SqlDialect::MySql);
     assert_line(
         &out,
-        "ALTER TABLE `users` MODIFY COLUMN `nick` -- unknown type;",
+        "-- Manual migration required: change nullability of users.nick (column type required by MySQL MODIFY COLUMN)",
     );
 }
 
@@ -410,6 +415,13 @@ fn sql_add_fk_named_and_unnamed_per_dialect() {
     let r = schema_with(m);
     for d in ALL {
         let out = sql(&r, d);
+        if d == SqlDialect::Sqlite {
+            assert!(
+                out.contains("-- SQLite does not support ALTER TABLE ADD FOREIGN KEY"),
+                "{out}"
+            );
+            continue;
+        }
         let cols = format!("{}, {}", q(d, "a"), q(d, "b"));
         let refs = format!("{}, {}", q(d, "x"), q(d, "y"));
         assert_line(
@@ -567,11 +579,14 @@ fn sql_pk_change_mysql() {
 fn sql_pk_change_postgres_and_mssql_drop_named_constraint() {
     let r = pk_change(Some(&["id"]), Some(&["uuid"]));
     let pg = sql(&r, SqlDialect::Postgres);
-    assert_line(&pg, "ALTER TABLE \"t\" DROP CONSTRAINT IF EXISTS t_pkey;");
+    assert_line(
+        &pg,
+        "ALTER TABLE \"t\" DROP CONSTRAINT IF EXISTS \"t_pkey\";",
+    );
     assert_line(&pg, "ALTER TABLE \"t\" ADD PRIMARY KEY (\"uuid\");");
 
     let ms = sql(&r, SqlDialect::Mssql);
-    assert_line(&ms, "ALTER TABLE [t] DROP CONSTRAINT IF EXISTS t_pkey;");
+    assert_line(&ms, "ALTER TABLE [t] DROP CONSTRAINT IF EXISTS [t_pkey];");
     assert_line(&ms, "ALTER TABLE [t] ADD PRIMARY KEY ([uuid]);");
 }
 

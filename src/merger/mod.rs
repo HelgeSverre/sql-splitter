@@ -55,12 +55,12 @@ impl Merger {
     }
 
     pub fn with_tables(mut self, tables: HashSet<String>) -> Self {
-        self.config.tables = Some(tables);
+        self.config.tables = Some(tables.into_iter().map(|t| t.to_lowercase()).collect());
         self
     }
 
     pub fn with_exclude(mut self, exclude: HashSet<String>) -> Self {
-        self.config.exclude = exclude;
+        self.config.exclude = exclude.into_iter().map(|t| t.to_lowercase()).collect();
         self
     }
 
@@ -89,9 +89,20 @@ impl Merger {
             );
         }
 
+        let canonical_output = self
+            .output
+            .as_ref()
+            .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
+
         let mut files: Vec<(String, PathBuf)> = sql_files
             .into_iter()
-            .filter(|(name, _)| {
+            .filter(|(name, path)| {
+                if let Some(ref out_canon) = canonical_output {
+                    let p_canon = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+                    if &p_canon == out_canon {
+                        return false;
+                    }
+                }
                 let name_lower = name.to_lowercase();
                 if let Some(ref include) = self.config.tables {
                     if !include.contains(&name_lower) {
@@ -171,16 +182,27 @@ impl Merger {
             )?;
 
             // Stream file content as raw bytes (byte-exact, no per-line
-            // allocation, and non-UTF-8 data passes through untouched)
+            // allocation, and non-UTF-8 data passes through untouched). Strip
+            // a leading UTF-8 BOM so it is never injected mid-stream.
             let mut file = File::open(path)?;
             let mut last_byte = b'\n';
+            let mut first_chunk = true;
             loop {
                 let n = file.read(&mut buf)?;
                 if n == 0 {
                     break;
                 }
-                writer.write_all(&buf[..n])?;
-                last_byte = buf[n - 1];
+                let slice = if first_chunk && n >= 3 && buf[..3] == [0xEF, 0xBB, 0xBF] {
+                    first_chunk = false;
+                    &buf[3..n]
+                } else {
+                    first_chunk = false;
+                    &buf[..n]
+                };
+                if !slice.is_empty() {
+                    writer.write_all(slice)?;
+                    last_byte = slice[slice.len() - 1];
+                }
                 input_done += n as u64;
             }
 

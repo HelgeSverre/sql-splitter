@@ -627,12 +627,21 @@ impl<'a> DumpLoader<'a> {
     fn convert_identifiers(stmt: &str, dialect: SqlDialect) -> String {
         match dialect {
             SqlDialect::MySql => {
-                // Convert backticks to double quotes
+                // Convert backticks to double quotes, honoring MySQL `\'` and `\\`
+                // escapes inside single-quoted string literals.
                 let mut result = String::with_capacity(stmt.len());
                 let mut in_string = false;
                 let mut in_backtick = false;
+                let mut chars = stmt.chars().peekable();
 
-                for c in stmt.chars() {
+                while let Some(c) = chars.next() {
+                    if in_string && c == '\\' {
+                        result.push(c);
+                        if let Some(next) = chars.next() {
+                            result.push(next);
+                        }
+                        continue;
+                    }
                     if c == '\'' && !in_backtick {
                         in_string = !in_string;
                         result.push(c);
@@ -646,19 +655,23 @@ impl<'a> DumpLoader<'a> {
                 result
             }
             SqlDialect::Mssql => {
-                // Convert brackets to double quotes, strip N prefix from strings
+                // Convert brackets to double quotes, strip N/n prefix from N'string'
+                // only at a word boundary so keywords like `IN'foo'` are untouched.
                 let mut result = String::with_capacity(stmt.len());
                 let mut in_string = false;
                 let mut in_bracket = false;
+                let mut prev_is_word = false;
                 let mut chars = stmt.chars().peekable();
 
                 while let Some(c) = chars.next() {
                     if c == '\'' && !in_bracket {
                         in_string = !in_string;
                         result.push(c);
+                        prev_is_word = false;
                     } else if c == '[' && !in_string {
                         in_bracket = true;
                         result.push('"');
+                        prev_is_word = false;
                     } else if c == ']' && !in_string {
                         // Handle ]] escape
                         if chars.peek() == Some(&']') {
@@ -668,11 +681,18 @@ impl<'a> DumpLoader<'a> {
                             in_bracket = false;
                             result.push('"');
                         }
-                    } else if c == 'N' && !in_string && !in_bracket && chars.peek() == Some(&'\'') {
-                        // Strip N prefix from N'string'
-                        // Don't push the N, the quote will be pushed in next iteration
+                        prev_is_word = false;
+                    } else if (c == 'N' || c == 'n')
+                        && !in_string
+                        && !in_bracket
+                        && !prev_is_word
+                        && chars.peek() == Some(&'\'')
+                    {
+                        // Strip N/n prefix from N'string'
+                        prev_is_word = false;
                     } else {
                         result.push(c);
+                        prev_is_word = c.is_ascii_alphanumeric() || c == '_';
                     }
                 }
                 result
@@ -769,8 +789,10 @@ impl<'a> DumpLoader<'a> {
         static RE_COMMENT: Lazy<Regex> =
             Lazy::new(|| Regex::new(r"(?i)\s*COMMENT\s*=?\s*'[^']*'").unwrap());
 
-        // Remove MySQL conditional comments
-        static RE_COND_COMMENT: Lazy<Regex> = Lazy::new(|| Regex::new(r"/\*!\d+\s*|\*/").unwrap());
+        // Unwrap MySQL conditional comments `/*!50003 ... */` without deleting
+        // the closing `*/` of ordinary `/* ... */` block comments.
+        static RE_COND_COMMENT: Lazy<Regex> =
+            Lazy::new(|| Regex::new(r"(?s)/\*!\d+\s*(.*?)\*/").unwrap());
 
         // Remove ON UPDATE CURRENT_TIMESTAMP, including MySQL 8's function-call
         // spelling CURRENT_TIMESTAMP() / CURRENT_TIMESTAMP(6). Without the
@@ -819,7 +841,7 @@ impl<'a> DumpLoader<'a> {
             (&RE_ROW_FORMAT, ""),
             (&RE_KEY_BLOCK, ""),
             (&RE_COMMENT, ""),
-            (&RE_COND_COMMENT, ""),
+            (&RE_COND_COMMENT, "$1"),
             (&RE_ON_UPDATE, ""),
             (&RE_DEFAULT_CURRENT_TIMESTAMP_CALL, "$1"),
             (&RE_KEY_USING, ")"),
@@ -930,9 +952,13 @@ impl<'a> DumpLoader<'a> {
 
     /// Strip PostgreSQL-specific syntax
     fn strip_postgres_syntax(stmt: &str) -> String {
-        // Remove type casts
+        // Remove type casts (explicit multi-word PG types + optional `(p)` and `[]`,
+        // without eating trailing `NOT NULL` / `UNIQUE` constraints).
         static RE_CAST: Lazy<Regex> = Lazy::new(|| {
-            Regex::new(r"::[a-zA-Z_][a-zA-Z0-9_]*(?:\s+[a-zA-Z_][a-zA-Z0-9_]*)*").unwrap()
+            Regex::new(
+                r#"(?i)::(?:character\s+varying|double\s+precision|bit\s+varying|timestamp(?:\s*\(\s*\d+\s*\))?\s+(?:with|without)\s+time\s+zone|time(?:\s*\(\s*\d+\s*\))?\s+(?:with|without)\s+time\s+zone|(?:[a-zA-Z_][a-zA-Z0-9_]*|"(?:[^"]|"")*")(?:\s*\.\s*(?:[a-zA-Z_][a-zA-Z0-9_]*|"(?:[^"]|"")*"))*)(?:\s*\([^)]*\))?(?:\[\])*"#,
+            )
+            .unwrap()
         });
 
         // Remove nextval() - DuckDB handles sequences differently
@@ -950,31 +976,44 @@ impl<'a> DumpLoader<'a> {
         // Remove WITH clause (storage parameters)
         static RE_WITH: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\s*WITH\s*\([^)]+\)").unwrap());
 
-        static RULES: &[Rule] = &[
+        static QUOTE_SAFE_RULES: &[Rule] = &[
             (&RE_CAST, ""),
-            (&RE_NEXTVAL, ""),
             (&RE_NOW, "DEFAULT CURRENT_TIMESTAMP"),
             (&RE_INHERITS, ""),
             (&RE_WITH, ""),
         ];
 
-        // Remove schema prefix, then the rest
-        apply_rules(RULES, &Self::strip_schema_prefix(stmt)).into_owned()
+        // Remove schema prefix and casts outside string literals so string data
+        // such as `'See public.users'` or `'::1'` is never modified, then strip
+        // `DEFAULT nextval('seq_name')` (which spans a quoted sequence name).
+        let stripped = Self::strip_schema_prefix(stmt);
+        let cast_stripped = map_outside_single_quotes(&stripped, |seg| {
+            apply_rules(QUOTE_SAFE_RULES, seg).into_owned()
+        });
+        RE_NEXTVAL.replace_all(&cast_stripped, "").into_owned()
     }
 
-    /// Strip schema prefix (e.g., public.users -> users)
+    /// Strip schema prefix (e.g., public.users or "public"."users" -> users)
+    /// outside single-quoted string literals.
     fn strip_schema_prefix(stmt: &str) -> String {
-        static RE_SCHEMA: Lazy<Regex> =
-            Lazy::new(|| Regex::new(r#"(?i)\b(public|pg_catalog|pg_temp)\s*\.\s*"#).unwrap());
-        RE_SCHEMA.replace_all(stmt, "").to_string()
+        static RE_SCHEMA: Lazy<Regex> = Lazy::new(|| {
+            Regex::new(
+                r#"(?i)(?:"(public|pg_catalog|pg_temp)"|\b(public|pg_catalog|pg_temp))\s*\.\s*"#,
+            )
+            .unwrap()
+        });
+        map_outside_single_quotes(stmt, |seg| RE_SCHEMA.replace_all(seg, "").into_owned())
     }
 
     /// Strip MSSQL schema prefix (dbo., etc.) for both CREATE TABLE and INSERT
+    /// outside single-quoted string literals.
     fn strip_mssql_schema_prefix(stmt: &str) -> String {
         // Remove schema prefix (dbo., schema.) - quoted or unquoted
-        static RE_SCHEMA: Lazy<Regex> =
-            Lazy::new(|| Regex::new(r#"(?i)"?(dbo|master|tempdb|model|msdb)"?\s*\.\s*"#).unwrap());
-        RE_SCHEMA.replace_all(stmt, "").to_string()
+        static RE_SCHEMA: Lazy<Regex> = Lazy::new(|| {
+            Regex::new(r#"(?i)(?:"(dbo|master|tempdb|model|msdb)"|\b(dbo|master|tempdb|model|msdb))\s*\.\s*"#)
+                .unwrap()
+        });
+        map_outside_single_quotes(stmt, |seg| RE_SCHEMA.replace_all(seg, "").into_owned())
     }
 
     /// Strip MSSQL-specific syntax
@@ -1089,6 +1128,42 @@ impl<'a> DumpLoader<'a> {
             1
         }
     }
+}
+
+/// Apply `f` only to segments outside single-quoted SQL string literals.
+fn map_outside_single_quotes(stmt: &str, mut f: impl FnMut(&str) -> String) -> String {
+    let bytes = stmt.as_bytes();
+    let mut out = String::with_capacity(stmt.len());
+    let mut i = 0;
+    let mut seg_start = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            if i > seg_start {
+                out.push_str(&f(&stmt[seg_start..i]));
+            }
+            let lit_start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&stmt[lit_start..i]);
+            seg_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if seg_start < bytes.len() {
+        out.push_str(&f(&stmt[seg_start..]));
+    }
+    out
 }
 
 #[cfg(test)]

@@ -121,14 +121,15 @@ impl TableState {
     }
 }
 
-/// Hash a row by schema column identity to detect modifications.
+/// Hash a row by logical column name (case-insensitive) to detect modifications.
 ///
-/// INSERT and COPY can provide reordered or partial column lists, so the
-/// position in `values` is not a stable table column identity. `column_map`
-/// maps each schema column to its position in this specific statement.
+/// Using the column name rather than per-file `schema_index` ensures that
+/// inserting or reordering an ignored column in one dump does not change the
+/// digest of unchanged rows.
 fn hash_row_digest(
     values: &[mysql_insert::PkValue],
     column_map: &[Option<usize>],
+    table_schema: &crate::schema::TableSchema,
     ignore_indices: &[usize],
 ) -> u64 {
     let mut hasher = ahash::AHasher::default();
@@ -136,7 +137,14 @@ fn hash_row_digest(
         if ignore_indices.contains(&schema_index) {
             continue;
         }
-        schema_index.hash(&mut hasher);
+        if let Some(col) = table_schema.columns.get(schema_index) {
+            for b in col.name.bytes() {
+                b.to_ascii_lowercase().hash(&mut hasher);
+            }
+            0xffu8.hash(&mut hasher);
+        } else {
+            schema_index.hash(&mut hasher);
+        }
         match value_index.and_then(|index| values.get(index)) {
             Some(value) => {
                 1u8.hash(&mut hasher);
@@ -167,8 +175,9 @@ pub struct DataDiffer {
     warned_tables: AHashMap<String, ()>,
     /// Compiled ignore column patterns
     ignore_patterns: Vec<Pattern>,
-    /// Cache of ignored column indices per table
-    ignore_indices_cache: AHashMap<String, Vec<usize>>,
+    /// Cache of ignored column indices per (is_old, table_name) so schema
+    /// changes between old and new dumps never share stale column ordinals.
+    ignore_indices_cache: AHashMap<(bool, String), Vec<usize>>,
 }
 
 /// Parsed row inputs needed to record one side of a data diff.
@@ -176,6 +185,7 @@ struct RowRecord<'a> {
     key_values: &'a Option<smallvec::SmallVec<[mysql_insert::PkValue; 2]>>,
     all_values: &'a [mysql_insert::PkValue],
     column_map: &'a [Option<usize>],
+    table_schema: &'a crate::schema::TableSchema,
     ignore_indices: &'a [usize],
     uses_all_values_as_key: bool,
 }
@@ -198,14 +208,16 @@ impl DataDiffer {
         }
     }
 
-    /// Get ignored column indices for a table
+    /// Get ignored column indices for a table on one side (old or new)
     fn get_ignore_indices(
         &mut self,
         table_name: &str,
         table_schema: &crate::schema::TableSchema,
+        is_old: bool,
     ) -> Vec<usize> {
         let table_lower = table_name.to_lowercase();
-        if let Some(indices) = self.ignore_indices_cache.get(&table_lower) {
+        let cache_key = (is_old, table_lower.clone());
+        if let Some(indices) = self.ignore_indices_cache.get(&cache_key) {
             return indices.clone();
         }
 
@@ -221,6 +233,7 @@ impl DataDiffer {
             if should_ignore_column(table_name, &col.name, &self.ignore_patterns) {
                 // Warn if trying to ignore a PK column (but still allow it for non-PK uses)
                 if pk_indices.contains(&i) && !self.warned_tables.contains_key(&table_lower) {
+                    self.warned_tables.insert(table_lower.clone(), ());
                     self.warnings.push(DiffWarning {
                         table: Some(table_name.to_string()),
                         message: format!(
@@ -233,8 +246,7 @@ impl DataDiffer {
             }
         }
 
-        self.ignore_indices_cache
-            .insert(table_lower, indices.clone());
+        self.ignore_indices_cache.insert(cache_key, indices.clone());
         indices
     }
 
@@ -272,10 +284,13 @@ impl DataDiffer {
         }
     }
 
-    /// Extract PK from all_values using the given column indices
+    /// Extract PK from all_values using the given schema column indices mapped
+    /// through `column_map` (so reordered INSERT/COPY column lists resolve to
+    /// the right value position).
     fn extract_pk_from_values(
         &self,
         all_values: &[mysql_insert::PkValue],
+        column_map: &[Option<usize>],
         pk_indices: &[usize],
     ) -> Option<smallvec::SmallVec<[mysql_insert::PkValue; 2]>> {
         if pk_indices.is_empty() {
@@ -283,8 +298,9 @@ impl DataDiffer {
         }
         let mut pk_values: smallvec::SmallVec<[mysql_insert::PkValue; 2]> =
             smallvec::SmallVec::new();
-        for &idx in pk_indices {
-            let val = all_values.get(idx)?;
+        for &schema_idx in pk_indices {
+            let val_idx = column_map.get(schema_idx).copied().flatten()?;
+            let val = all_values.get(val_idx)?;
             if val.is_null() {
                 return None;
             }
@@ -475,7 +491,7 @@ impl DataDiffer {
             self.get_effective_pk_indices(table_name, table_schema);
 
         // Get ignore indices for this table
-        let ignore_indices = self.get_ignore_indices(table_name, table_schema);
+        let ignore_indices = self.get_ignore_indices(table_name, table_schema, is_old);
 
         // Warn about invalid override columns (once per table)
         if !invalid_cols.is_empty() && !self.warned_tables.contains_key(table_name) {
@@ -492,7 +508,7 @@ impl DataDiffer {
         for row in rows {
             let uses_all_values_as_key = self.options.allow_no_pk && pk_indices.is_empty();
             let effective_pk = if has_override {
-                self.extract_pk_from_values(&row.all_values, &pk_indices)
+                self.extract_pk_from_values(&row.all_values, &row.column_map, &pk_indices)
             } else if uses_all_values_as_key {
                 Some(self.extract_all_non_ignored_values(
                     &row.all_values,
@@ -509,6 +525,7 @@ impl DataDiffer {
                     key_values: &effective_pk,
                     all_values: &row.all_values,
                     column_map: &row.column_map,
+                    table_schema,
                     ignore_indices: &ignore_indices,
                     uses_all_values_as_key,
                 },
@@ -542,7 +559,7 @@ impl DataDiffer {
             self.get_effective_pk_indices(table_name, table_schema);
 
         // Get ignore indices for this table
-        let ignore_indices = self.get_ignore_indices(table_name, table_schema);
+        let ignore_indices = self.get_ignore_indices(table_name, table_schema, is_old);
 
         // Warn about invalid override columns (once per table)
         if !invalid_cols.is_empty() && !self.warned_tables.contains_key(table_name) {
@@ -559,7 +576,7 @@ impl DataDiffer {
         for row in rows {
             let uses_all_values_as_key = self.options.allow_no_pk && pk_indices.is_empty();
             let effective_pk = if has_override {
-                self.extract_pk_from_values(&row.all_values, &pk_indices)
+                self.extract_pk_from_values(&row.all_values, &row.column_map, &pk_indices)
             } else if uses_all_values_as_key {
                 Some(self.extract_all_non_ignored_values(
                     &row.all_values,
@@ -576,6 +593,7 @@ impl DataDiffer {
                     key_values: &effective_pk,
                     all_values: &row.all_values,
                     column_map: &row.column_map,
+                    table_schema,
                     ignore_indices: &ignore_indices,
                     uses_all_values_as_key,
                 },
@@ -666,7 +684,12 @@ impl DataDiffer {
                     // column, including reordered INSERT/COPY column lists.
                     pk_hash
                 } else {
-                    hash_row_digest(row.all_values, row.column_map, row.ignore_indices)
+                    hash_row_digest(
+                        row.all_values,
+                        row.column_map,
+                        row.table_schema,
+                        row.ignore_indices,
+                    )
                 };
                 let was_new = map.insert(pk_hash, row_digest).is_none();
                 if was_new {

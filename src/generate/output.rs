@@ -282,13 +282,13 @@ impl ProtectedSpool {
         self.file.flush()
     }
 
-    /// Flush buffered writes, seek to the start, and return a reader over the
-    /// spooled records.
-    pub fn rewind(&mut self) -> io::Result<SpoolReader<&mut File>> {
+    /// Flush buffered writes, seek to the start, and return a buffered reader
+    /// over the spooled records.
+    pub fn rewind(&mut self) -> io::Result<SpoolReader<io::BufReader<&mut File>>> {
         self.file.flush()?;
         let file = self.file.get_mut();
         file.rewind()?;
-        Ok(SpoolReader::new(file))
+        Ok(SpoolReader::new(io::BufReader::new(file)))
     }
 }
 
@@ -937,7 +937,7 @@ pub enum FamilyRowReplay<'a> {
     /// Rows that remained within the configured memory budget.
     Memory(std::vec::IntoIter<SpooledRow>),
     /// Rows decoded incrementally from a protected spool.
-    Spool(SpoolReader<&'a mut File>),
+    Spool(SpoolReader<io::BufReader<&'a mut File>>),
 }
 
 impl Iterator for FamilyRowReplay<'_> {

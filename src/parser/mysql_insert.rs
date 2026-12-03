@@ -27,7 +27,7 @@ pub enum RowExtraction {
 }
 
 /// Primary key value representation supporting common types
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
 pub enum PkValue {
     /// Integer value (covers most PKs)
     Int(i64),
@@ -37,6 +37,44 @@ pub enum PkValue {
     Text(Box<str>),
     /// NULL value (typically means "no dependency" for FKs)
     Null,
+}
+
+impl PartialEq for PkValue {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (PkValue::Int(a), PkValue::Int(b)) => a == b,
+            (PkValue::BigInt(a), PkValue::BigInt(b)) => a == b,
+            (PkValue::Int(a), PkValue::BigInt(b)) => i128::from(*a) == *b,
+            (PkValue::BigInt(a), PkValue::Int(b)) => *a == i128::from(*b),
+            (PkValue::Text(a), PkValue::Text(b)) => a == b,
+            (PkValue::Null, PkValue::Null) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for PkValue {}
+
+impl std::hash::Hash for PkValue {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self {
+            PkValue::Int(i) => {
+                0u8.hash(state);
+                i128::from(*i).hash(state);
+            }
+            PkValue::BigInt(i) => {
+                0u8.hash(state);
+                i.hash(state);
+            }
+            PkValue::Text(s) => {
+                2u8.hash(state);
+                s.hash(state);
+            }
+            PkValue::Null => {
+                3u8.hash(state);
+            }
+        }
+    }
 }
 
 impl PkValue {
@@ -193,8 +231,9 @@ pub(crate) fn scan_insert_header(stmt: &[u8], dialect: SqlDialect) -> HeaderScan
             continue;
         }
         if block_comment_depth > 0 {
+            let nest_block = matches!(dialect, SqlDialect::Postgres | SqlDialect::Mssql);
             match (b, stmt.get(i + 1)) {
-                (b'/', Some(b'*')) => {
+                (b'/', Some(b'*')) if nest_block => {
                     block_comment_depth += 1;
                     i += 2;
                 }
@@ -209,10 +248,9 @@ pub(crate) fn scan_insert_header(stmt: &[u8], dialect: SqlDialect) -> HeaderScan
 
         if in_single {
             // A VALUES-less INSERT ... SELECT can contain string literals in
-            // its SELECT expression, so both doubled and backslash-escaped
-            // quotes must stay inside the literal while looking for the
-            // statement terminator.
-            if b == b'\\' && i + 1 < stmt.len() {
+            // its SELECT expression. Only MySQL treats `\` as an escape inside
+            // ordinary single-quoted strings.
+            if dialect == SqlDialect::MySql && b == b'\\' && i + 1 < stmt.len() {
                 i += 2;
                 continue;
             }
@@ -702,10 +740,14 @@ impl<'a> InsertParser<'a> {
 
         let b = self.stmt[self.pos];
 
-        // NULL
+        // NULL (require word boundary so NULLIF(...) is not split into NULL + IF(...))
         if self.pos + 4 <= self.stmt.len() {
             let word = &self.stmt[self.pos..self.pos + 4];
-            if word.eq_ignore_ascii_case(b"NULL") {
+            let next_is_word = self
+                .stmt
+                .get(self.pos + 4)
+                .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_');
+            if word.eq_ignore_ascii_case(b"NULL") && !next_is_word {
                 self.pos += 4;
                 return ParsedValue::Null;
             }
@@ -893,7 +935,7 @@ impl<'a> InsertParser<'a> {
                     let c = self.stmt[self.pos];
                     if let Some(q) = quote {
                         if c == b'\\' && honor_backslash {
-                            self.pos += 2;
+                            self.pos = (self.pos + 2).min(self.stmt.len());
                             continue;
                         }
                         if c == q {
@@ -1124,19 +1166,141 @@ pub fn parse_insert_tuple(
 }
 
 /// Find the extent of one INSERT tuple beginning at `data[0]` (which must be
-/// `(`), using the exact same logic as [`InsertParser::parse_row`].
+/// `(`) without allocating any [`ParsedRow`] or value buffers.
 ///
 /// Returns `(consumed, complete)`: `consumed` is the number of bytes the tuple
 /// occupies (so `data[..consumed]` is the raw tuple), and `complete` is `false`
 /// when `data` ended before the matching `)` (the caller should buffer more).
 /// Returns `None` only when `data` does not start at a `(`.
 pub(crate) fn scan_insert_tuple(data: &[u8], dialect: SqlDialect) -> Option<(usize, bool)> {
-    let mut p = InsertParser::new(data)
-        .with_dialect(dialect)
-        .with_extraction(RowExtraction::ValuesOnly);
-    // parse_row returns None only when not positioned at '('.
-    p.parse_row()?;
-    Some((p.pos, p.last_complete))
+    if data.first() != Some(&b'(') {
+        return None;
+    }
+
+    let is_mysql = dialect == SqlDialect::MySql;
+    let is_postgres = dialect == SqlDialect::Postgres;
+    let is_mssql = dialect == SqlDialect::Mssql;
+    let nest_block = is_postgres || is_mssql;
+
+    let mut i = 1usize;
+    let mut depth = 1usize;
+    let mut in_single = false;
+    let mut in_escape_string = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut in_bracket = false;
+    let mut in_line_comment = false;
+    let mut block_comment_depth = 0usize;
+
+    while i < data.len() {
+        let b = data[i];
+
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if block_comment_depth > 0 {
+            if nest_block && b == b'/' && data.get(i + 1) == Some(&b'*') {
+                block_comment_depth += 1;
+                i += 2;
+            } else if b == b'*' && data.get(i + 1) == Some(&b'/') {
+                block_comment_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_single {
+            if (is_mysql || in_escape_string) && b == b'\\' {
+                if i + 1 >= data.len() {
+                    return Some((data.len(), false));
+                }
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                if data.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+                in_escape_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                if data.get(i + 1) == Some(&b'"') {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_backtick {
+            if b == b'`' {
+                if data.get(i + 1) == Some(&b'`') {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_bracket {
+            if b == b']' {
+                if data.get(i + 1) == Some(&b']') {
+                    i += 2;
+                    continue;
+                }
+                in_bracket = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'\'' => {
+                in_single = true;
+                in_escape_string = is_postgres
+                    && i > 0
+                    && matches!(data[i - 1], b'E' | b'e')
+                    && (i < 2 || !(data[i - 2].is_ascii_alphanumeric() || data[i - 2] == b'_'));
+            }
+            b'"' => in_double = true,
+            b'`' if is_mysql => in_backtick = true,
+            b'[' if is_mssql => in_bracket = true,
+            b'-' if data.get(i + 1) == Some(&b'-') => {
+                in_line_comment = true;
+                i += 2;
+                continue;
+            }
+            b'/' if data.get(i + 1) == Some(&b'*') => {
+                block_comment_depth = 1;
+                i += 2;
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((i + 1, true));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    Some((data.len(), false))
 }
 
 /// Parse all rows from a MySQL INSERT statement

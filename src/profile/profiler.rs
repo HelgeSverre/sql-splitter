@@ -1037,10 +1037,23 @@ fn observe_text(sketches: &mut ColumnSketches, kind: ColumnKind, s: &str) {
 
 /// Parse a boolean rendered as text (`t`/`true`/`1`/`yes` and their negatives).
 fn parse_bool(s: &str) -> Option<bool> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "t" | "true" | "yes" | "y" => Some(true),
-        "f" | "false" | "no" | "n" => Some(false),
-        _ => None,
+    let trimmed = s.trim();
+    if trimmed.eq_ignore_ascii_case("t")
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("yes")
+        || trimmed.eq_ignore_ascii_case("y")
+        || trimmed == "1"
+    {
+        Some(true)
+    } else if trimmed.eq_ignore_ascii_case("f")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+        || trimmed.eq_ignore_ascii_case("n")
+        || trimmed == "0"
+    {
+        Some(false)
+    } else {
+        None
     }
 }
 

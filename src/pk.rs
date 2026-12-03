@@ -19,10 +19,10 @@ pub fn hash_pk_value_into<H: Hasher>(value: &PkValue, hasher: &mut H) {
     match value {
         PkValue::Int(i) => {
             0u8.hash(hasher);
-            i.hash(hasher);
+            i128::from(*i).hash(hasher);
         }
         PkValue::BigInt(i) => {
-            1u8.hash(hasher);
+            0u8.hash(hasher);
             i.hash(hasher);
         }
         PkValue::Text(s) => {

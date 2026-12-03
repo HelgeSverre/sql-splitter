@@ -837,11 +837,15 @@ impl Converter {
         }
 
         // PG→MySQL: map ordinary types first, then replace enums while quoted
-        // type identity is still available. Injecting labels after type mapping
-        // prevents label text such as `UUID` from being rewritten as a type.
+        // type identity is still available.
+        // MSSQL source: map data types BEFORE converting `[...]` identifiers so
+        // `[TIMESTAMP]` and `[INT]` match before becoming `"TIMESTAMP"`.
         if self.from == SqlDialect::Postgres && self.to == SqlDialect::MySql {
             result = self.convert_data_types(&result);
             result = self.rewrite_pg_enum_types_to_mysql_inline(&result)?;
+            result = self.convert_identifiers(&result);
+        } else if self.from == SqlDialect::Mssql && self.to != SqlDialect::Mssql {
+            result = self.convert_data_types(&result);
             result = self.convert_identifiers(&result);
         } else {
             result = self.convert_identifiers(&result);
@@ -1115,6 +1119,15 @@ impl Converter {
             result = self.narrow_pg_enum_columns(&result, table_name);
         }
 
+        // Convert MSSQL-specific syntax BEFORE identifier conversion
+        if self.from == SqlDialect::Mssql && self.to != SqlDialect::Mssql {
+            result = self.strip_mssql_schema_prefix(&result);
+            result = self.convert_mssql_getdate(&result);
+            result = self.strip_mssql_on_filegroup(&result);
+            result = self.strip_mssql_clustered(&result);
+            result = self.convert_mssql_unicode_strings(&result);
+        }
+
         if self.from == SqlDialect::Postgres && self.to == SqlDialect::MySql {
             result = self.convert_data_types(&result);
             result = self.rewrite_pg_enum_types_to_mysql_inline(&result)?;
@@ -1123,6 +1136,9 @@ impl Converter {
             if postgres_alter_type {
                 result = strip_alter_type_using(&result);
             }
+        } else if self.from == SqlDialect::Mssql && self.to != SqlDialect::Mssql {
+            result = self.convert_data_types(&result);
+            result = self.convert_identifiers(&result);
         } else {
             result = self.convert_identifiers(&result);
             result = self.convert_data_types(&result);
@@ -1229,6 +1245,11 @@ impl Converter {
         // widened) by a later, unrelated table created with the same name.
         if let Some(table) = table_name {
             self.enum_registry.forget_table(table);
+        }
+
+        // Strip MSSQL schema prefix before identifier conversion
+        if self.from == SqlDialect::Mssql && self.to != SqlDialect::Mssql {
+            result = self.strip_mssql_schema_prefix(&result);
         }
 
         result = self.convert_identifiers(&result);
@@ -1491,37 +1512,41 @@ impl Converter {
 
     /// Check if statement is a MySQL session command
     fn is_mysql_session_command(&self, stmt: &str) -> bool {
-        let upper = stmt.to_uppercase();
-        upper.contains("SET NAMES")
-            || upper.contains("SET CHARACTER")
-            || upper.contains("SET SQL_MODE")
-            || upper.contains("SET TIME_ZONE")
-            || upper.contains("SET FOREIGN_KEY_CHECKS")
-            || upper.contains("LOCK TABLES")
-            || upper.contains("UNLOCK TABLES")
+        let stripped = self.strip_leading_sql_comments(stmt);
+        let upper = stripped.to_uppercase();
+        upper.starts_with("SET NAMES")
+            || upper.starts_with("SET CHARACTER")
+            || upper.starts_with("SET SQL_MODE")
+            || upper.starts_with("SET TIME_ZONE")
+            || upper.starts_with("SET FOREIGN_KEY_CHECKS")
+            || upper.starts_with("SET UNIQUE_CHECKS")
+            || upper.starts_with("SET AUTOCOMMIT")
+            || upper.starts_with("LOCK TABLES")
+            || upper.starts_with("UNLOCK TABLES")
     }
 
     /// Check if statement is a PostgreSQL session command or unsupported statement
     fn is_postgres_session_command(&self, stmt: &str) -> bool {
-        let upper = stmt.to_uppercase();
+        let stripped = self.strip_leading_sql_comments(stmt);
+        let upper = stripped.to_uppercase();
         // Session/transaction settings
-        upper.contains("SET CLIENT_ENCODING")
-            || upper.contains("SET STANDARD_CONFORMING_STRINGS")
-            || upper.contains("SET CHECK_FUNCTION_BODIES")
-            || upper.contains("SET SEARCH_PATH")
-            || upper.contains("SET DEFAULT_TABLESPACE")
-            || upper.contains("SET LOCK_TIMEOUT")
-            || upper.contains("SET IDLE_IN_TRANSACTION_SESSION_TIMEOUT")
-            || upper.contains("SET ROW_SECURITY")
-            || upper.contains("SET STATEMENT_TIMEOUT")
-            || upper.contains("SET XMLOPTION")
-            || upper.contains("SET CLIENT_MIN_MESSAGES")
-            || upper.contains("SET DEFAULT_TABLE_ACCESS_METHOD")
-            || upper.contains("SELECT PG_CATALOG")
+        upper.starts_with("SET CLIENT_ENCODING")
+            || upper.starts_with("SET STANDARD_CONFORMING_STRINGS")
+            || upper.starts_with("SET CHECK_FUNCTION_BODIES")
+            || upper.starts_with("SET SEARCH_PATH")
+            || upper.starts_with("SET DEFAULT_TABLESPACE")
+            || upper.starts_with("SET LOCK_TIMEOUT")
+            || upper.starts_with("SET IDLE_IN_TRANSACTION_SESSION_TIMEOUT")
+            || upper.starts_with("SET ROW_SECURITY")
+            || upper.starts_with("SET STATEMENT_TIMEOUT")
+            || upper.starts_with("SET XMLOPTION")
+            || upper.starts_with("SET CLIENT_MIN_MESSAGES")
+            || upper.starts_with("SET DEFAULT_TABLE_ACCESS_METHOD")
+            || upper.starts_with("SELECT PG_CATALOG")
             // Ownership/permission statements
-            || upper.contains("OWNER TO")
-            || upper.contains("GRANT ")
-            || upper.contains("REVOKE ")
+            || (upper.starts_with("ALTER ") && upper.contains(" OWNER TO "))
+            || upper.starts_with("GRANT ")
+            || upper.starts_with("REVOKE ")
     }
 
     /// Check if statement is a PostgreSQL-only feature that should be skipped
@@ -1534,13 +1559,17 @@ impl Converter {
         upper.starts_with("CREATE DOMAIN")
             || upper.starts_with("CREATE TYPE")
             || upper.starts_with("CREATE FUNCTION")
+            || upper.starts_with("CREATE OR REPLACE FUNCTION")
             || upper.starts_with("CREATE PROCEDURE")
+            || upper.starts_with("CREATE OR REPLACE PROCEDURE")
             || upper.starts_with("CREATE AGGREGATE")
             || upper.starts_with("CREATE OPERATOR")
             || upper.starts_with("CREATE SEQUENCE")
             || upper.starts_with("CREATE EXTENSION")
             || upper.starts_with("CREATE SCHEMA")
             || upper.starts_with("CREATE TRIGGER")
+            || upper.starts_with("CREATE OR REPLACE TRIGGER")
+            || upper.starts_with("CREATE MATERIALIZED VIEW")
             || upper.starts_with("ALTER DOMAIN")
             || upper.starts_with("ALTER TYPE")
             || upper.starts_with("ALTER FUNCTION")
@@ -1559,23 +1588,26 @@ impl Converter {
 
     /// Check if statement is a SQLite pragma
     fn is_sqlite_pragma(&self, stmt: &str) -> bool {
-        let upper = stmt.to_uppercase();
-        upper.contains("PRAGMA")
+        let stripped = self.strip_leading_sql_comments(stmt);
+        let upper = stripped.to_uppercase();
+        upper.starts_with("PRAGMA ") || upper.starts_with("PRAGMA\t")
     }
 
     /// Check if statement is an MSSQL session command
     fn is_mssql_session_command(&self, stmt: &str) -> bool {
-        let upper = stmt.to_uppercase();
-        upper.contains("SET ANSI_NULLS")
-            || upper.contains("SET QUOTED_IDENTIFIER")
-            || upper.contains("SET NOCOUNT")
-            || upper.contains("SET XACT_ABORT")
-            || upper.contains("SET ARITHABORT")
-            || upper.contains("SET ANSI_WARNINGS")
-            || upper.contains("SET ANSI_PADDING")
-            || upper.contains("SET CONCAT_NULL_YIELDS_NULL")
-            || upper.contains("SET NUMERIC_ROUNDABORT")
-            || upper.contains("SET IDENTITY_INSERT")
+        let stripped = self.strip_leading_sql_comments(stmt);
+        let upper = stripped.to_uppercase();
+        upper.starts_with("SET ANSI_NULLS")
+            || upper.starts_with("SET QUOTED_IDENTIFIER")
+            || upper.starts_with("SET NOCOUNT")
+            || upper.starts_with("SET XACT_ABORT")
+            || upper.starts_with("SET ARITHABORT")
+            || upper.starts_with("SET ANSI_WARNINGS")
+            || upper.starts_with("SET ANSI_PADDING")
+            || upper.starts_with("SET CONCAT_NULL_YIELDS_NULL")
+            || upper.starts_with("SET NUMERIC_ROUNDABORT")
+            || upper.starts_with("SET IDENTITY_INSERT")
+            || upper.starts_with("USE ")
     }
 
     /// Convert identifier quoting based on dialects
@@ -1601,22 +1633,22 @@ impl Converter {
 
     /// Convert backticks to double quotes
     pub fn backticks_to_double_quotes(&self, stmt: &str) -> String {
-        requote(stmt, '`', '"', '"')
+        requote(stmt, '`', '"', '"', self.from == SqlDialect::MySql)
     }
 
     /// Convert double quotes to backticks
     pub fn double_quotes_to_backticks(&self, stmt: &str) -> String {
-        requote(stmt, '"', '`', '`')
+        requote(stmt, '"', '`', '`', false)
     }
 
     /// Convert backticks to square brackets (for MSSQL)
     pub fn backticks_to_square_brackets(&self, stmt: &str) -> String {
-        requote(stmt, '`', '[', ']')
+        requote(stmt, '`', '[', ']', self.from == SqlDialect::MySql)
     }
 
     /// Convert double quotes to square brackets (for MSSQL)
     pub fn double_quotes_to_square_brackets(&self, stmt: &str) -> String {
-        requote(stmt, '"', '[', ']')
+        requote(stmt, '"', '[', ']', false)
     }
 
     /// Convert square brackets to backticks (from MSSQL to MySQL)
@@ -1679,24 +1711,11 @@ impl Converter {
                     RE_BARE_AI.replace_all(&seg, "").into_owned()
                 })
             }
-            (SqlDialect::Postgres, SqlDialect::MySql) => {
-                // SERIAL → INT AUTO_INCREMENT
-                // BIGSERIAL → BIGINT AUTO_INCREMENT
-                let result = stmt.replace("BIGSERIAL", "BIGINT AUTO_INCREMENT");
-                let result = result.replace("bigserial", "BIGINT AUTO_INCREMENT");
-                let result = result.replace("SMALLSERIAL", "SMALLINT AUTO_INCREMENT");
-                let result = result.replace("smallserial", "SMALLINT AUTO_INCREMENT");
-                let result = result.replace("SERIAL", "INT AUTO_INCREMENT");
-                result.replace("serial", "INT AUTO_INCREMENT")
-            }
-            (SqlDialect::Postgres, SqlDialect::Sqlite) => {
-                // SERIAL → INTEGER (SQLite auto-increments INTEGER PRIMARY KEY)
-                let result = stmt.replace("BIGSERIAL", "INTEGER");
-                let result = result.replace("bigserial", "INTEGER");
-                let result = result.replace("SMALLSERIAL", "INTEGER");
-                let result = result.replace("smallserial", "INTEGER");
-                let result = result.replace("SERIAL", "INTEGER");
-                result.replace("serial", "INTEGER")
+            (SqlDialect::Postgres, SqlDialect::MySql)
+            | (SqlDialect::Postgres, SqlDialect::Sqlite) => {
+                // SERIAL / BIGSERIAL / SMALLSERIAL are already converted with
+                // word boundaries and quote-skipping by `TypeMapper`.
+                stmt.to_string()
             }
             (SqlDialect::Sqlite, SqlDialect::MySql) => {
                 // SQLite uses INTEGER PRIMARY KEY for auto-increment
@@ -1808,8 +1827,40 @@ impl Converter {
             (SqlDialect::MySql, SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::Mssql) => {
                 self.mysql_escapes_to_standard(stmt)
             }
+            // Standard SQL dialects treat `\` as a literal byte, whereas MySQL
+            // (with default NO_BACKSLASH_ESCAPES off) interprets `\` as an
+            // escape character inside single-quoted string literals.
+            (SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::Mssql, SqlDialect::MySql) => {
+                self.standard_escapes_to_mysql(stmt)
+            }
             _ => stmt.to_string(),
         }
+    }
+
+    /// Escape literal backslashes inside single-quoted string literals for MySQL.
+    fn standard_escapes_to_mysql(&self, stmt: &str) -> String {
+        if !stmt.contains('\\') {
+            return stmt.to_string();
+        }
+        let mut result = String::with_capacity(stmt.len() + 8);
+        let mut chars = stmt.chars().peekable();
+        let mut in_string = false;
+
+        while let Some(c) = chars.next() {
+            if c == '\'' {
+                result.push(c);
+                if in_string && chars.peek() == Some(&'\'') {
+                    result.push(chars.next().unwrap());
+                } else {
+                    in_string = !in_string;
+                }
+            } else if c == '\\' && in_string {
+                result.push_str("\\\\");
+            } else {
+                result.push(c);
+            }
+        }
+        result
     }
 
     /// Convert MySQL backslash escapes to standard SQL double-quote escapes
@@ -2079,60 +2130,38 @@ impl Converter {
     }
 
     /// Convert MySQL's column-level `AUTO_INCREMENT` keyword to PostgreSQL's
-    /// `SERIAL`/`BIGSERIAL`, case-insensitively and string-literal-aware (a
-    /// DEFAULT value or CHECK expression containing the literal text
-    /// "AUTO_INCREMENT" must not be touched — see finding in issue #64 follow-up
-    /// review).
+    /// `SERIAL`/`BIGSERIAL`/`SMALLSERIAL`, handling `INT`/`INTEGER`/`BIGINT`/`SMALLINT`
+    /// even when modifiers such as `NOT NULL` sit between the type and `AUTO_INCREMENT`.
     fn convert_mysql_auto_increment_keyword(&self, stmt: &str) -> String {
-        let chars: Vec<char> = stmt.chars().collect();
-        let n = chars.len();
-        let mut result = String::with_capacity(stmt.len());
-        let mut in_string = false;
-        let mut i = 0;
+        use once_cell::sync::Lazy;
+        use regex::{Captures, Regex};
 
-        while i < n {
-            let c = chars[i];
-            if c == '\'' {
-                in_string = !in_string;
-                result.push(c);
-                i += 1;
-                continue;
-            }
-            if !in_string {
-                if let Some(after_type) = Self::match_keyword_ci(&chars, i, "BIGINT") {
-                    let mut j = after_type;
-                    while j < n && chars[j].is_whitespace() {
-                        j += 1;
-                    }
-                    if let Some(end) = Self::match_keyword_ci(&chars, j, "AUTO_INCREMENT") {
-                        result.push_str("BIGSERIAL");
-                        i = end;
-                        continue;
-                    }
+        static RE_AI_COL: Lazy<Regex> = Lazy::new(|| {
+            Regex::new(
+                r"(?i)\b(BIGINT|SMALLINT|INTEGER|INT)\b(\s+(?:UNSIGNED\s+|NOT\s+NULL\s+|NULL\s+)*)AUTO_INCREMENT\b",
+            )
+            .unwrap()
+        });
+        static RE_BARE_AI: Lazy<Regex> =
+            Lazy::new(|| Regex::new(r"(?i)\s*\bAUTO_INCREMENT\b").unwrap());
+
+        map_outside_string_literals(stmt, |seg| {
+            let replaced = RE_AI_COL.replace_all(seg, |caps: &Captures| {
+                let ty = caps[1].to_ascii_uppercase();
+                let serial = match ty.as_str() {
+                    "BIGINT" => "BIGSERIAL",
+                    "SMALLINT" => "SMALLSERIAL",
+                    _ => "SERIAL",
+                };
+                let mods = caps[2].trim_end();
+                if mods.is_empty() {
+                    serial.to_string()
+                } else {
+                    format!("{serial}{mods}")
                 }
-                if let Some(after_type) = Self::match_keyword_ci(&chars, i, "INT") {
-                    let mut j = after_type;
-                    while j < n && chars[j].is_whitespace() {
-                        j += 1;
-                    }
-                    if let Some(end) = Self::match_keyword_ci(&chars, j, "AUTO_INCREMENT") {
-                        result.push_str("SERIAL");
-                        i = end;
-                        continue;
-                    }
-                }
-                if let Some(end) = Self::match_keyword_ci(&chars, i, "AUTO_INCREMENT") {
-                    // Clean up any remaining standalone occurrence (e.g. when
-                    // other modifiers like NOT NULL sit between the type and
-                    // the keyword).
-                    i = end;
-                    continue;
-                }
-            }
-            result.push(c);
-            i += 1;
-        }
-        result
+            });
+            RE_BARE_AI.replace_all(&replaced, "").into_owned()
+        })
     }
 
     /// Convert MySQL `UNIQUE KEY [name] (cols) [USING BTREE|HASH]` table constraint
@@ -2170,12 +2199,13 @@ impl Converter {
         use once_cell::sync::Lazy;
         use regex::Regex;
 
-        // Match ::regclass, ::text, ::integer, etc. (including complex types
-        // like character varying, schema-qualified names like ::public.status,
-        // and quoted identifiers like ::"Order Status").
+        // Match explicit multi-word PostgreSQL type names (so trailing SQL
+        // constraints such as `NOT NULL` or `UNIQUE` are never consumed), OR a
+        // single/schema-qualified type name, with optional `(p)` and `[]` array
+        // brackets.
         static RE_CAST: Lazy<Regex> = Lazy::new(|| {
             Regex::new(
-                r#"::(?:(?:[a-zA-Z_][a-zA-Z0-9_]*|"(?:[^"]|"")*"))(?:\s*\.\s*(?:[a-zA-Z_][a-zA-Z0-9_]*|"(?:[^"]|"")*"))*(?:\s+(?:[a-zA-Z_][a-zA-Z0-9_]*|"(?:[^"]|"")*"))*"#,
+                r#"(?i)::(?:character\s+varying|double\s+precision|bit\s+varying|timestamp(?:\s*\(\s*\d+\s*\))?\s+(?:with|without)\s+time\s+zone|time(?:\s*\(\s*\d+\s*\))?\s+(?:with|without)\s+time\s+zone|(?:[a-zA-Z_][a-zA-Z0-9_]*|"(?:[^"]|"")*")(?:\s*\.\s*(?:[a-zA-Z_][a-zA-Z0-9_]*|"(?:[^"]|"")*"))*)(?:\s*\([^)]*\))?(?:\[\])*"#,
             )
             .unwrap()
         });
@@ -2398,7 +2428,7 @@ impl Converter {
         // Match [dbo].[table] or dbo.table and keep just [table] or table
         // We replace schema.table with just table, handling both bracketed and unbracketed forms
         static RE_MSSQL_SCHEMA: Lazy<Regex> =
-            Lazy::new(|| Regex::new(r"(?i)\[?dbo\]?\s*\.\s*").unwrap());
+            Lazy::new(|| Regex::new(r"(?i)(?:\[dbo\]|\bdbo)\s*\.\s*").unwrap());
 
         // Only outside string literals so a value like 'user dbo.smith' keeps
         // its text.
@@ -2778,22 +2808,49 @@ fn map_outside_string_literals(stmt: &str, f: impl Fn(&str) -> String) -> String
 
 /// Rewrite one self-delimiting identifier quote (`` ` `` or `"`) into
 /// `to_open`/`to_close`, skipping single-quoted string literals. A `'`
-/// inside a quoted identifier does not open a string.
-fn requote(stmt: &str, from: char, to_open: char, to_close: char) -> String {
+/// inside a quoted identifier does not open a string. When `honor_backslash`
+/// is true (MySQL source), `\'` and `\\` inside string literals are skipped
+/// atomically so `\'` never toggles `in_string`.
+fn requote(stmt: &str, from: char, to_open: char, to_close: char, honor_backslash: bool) -> String {
+    debug_assert!(from.is_ascii() && to_open.is_ascii() && to_close.is_ascii());
+    let from_b = from as u8;
+    let bytes = stmt.as_bytes();
+    if memchr::memchr(from_b, bytes).is_none() {
+        return stmt.to_string();
+    }
+
     let mut result = String::with_capacity(stmt.len());
     let mut in_string = false;
     let mut in_ident = false;
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
 
-    for c in stmt.chars() {
-        if c == '\'' && !in_ident {
-            in_string = !in_string;
-            result.push(c);
-        } else if c == from && !in_string {
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if honor_backslash && b == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if b == b'\'' {
+                in_string = false;
+            }
+            i += 1;
+        } else if b == b'\'' && !in_ident {
+            in_string = true;
+            i += 1;
+        } else if b == from_b {
+            result.push_str(&stmt[seg_start..i]);
             result.push(if in_ident { to_close } else { to_open });
             in_ident = !in_ident;
+            i += 1;
+            seg_start = i;
         } else {
-            result.push(c);
+            i += 1;
         }
+    }
+    if seg_start < bytes.len() {
+        result.push_str(&stmt[seg_start..]);
     }
     result
 }

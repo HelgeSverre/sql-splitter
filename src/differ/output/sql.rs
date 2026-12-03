@@ -104,9 +104,15 @@ pub fn format_sql(result: &DiffResult, dialect: SqlDialect) -> String {
         // Add columns
         for col in &modification.columns_added {
             let nullable = if col.is_nullable { "" } else { " NOT NULL" };
+            let add_kw = if dialect == SqlDialect::Mssql {
+                "ADD"
+            } else {
+                "ADD COLUMN"
+            };
             output.push_str(&format!(
-                "ALTER TABLE {} ADD COLUMN {} {}{};\n",
+                "ALTER TABLE {} {} {} {}{};\n",
                 quote_ident(dialect, &modification.table_name),
+                add_kw,
                 quote_identifier(dialect, &col.name),
                 col.col_type,
                 nullable
@@ -124,26 +130,33 @@ pub fn format_sql(result: &DiffResult, dialect: SqlDialect) -> String {
 
         // Modify columns
         for change in &modification.columns_modified {
-            let new_type = change.new_type.as_deref().unwrap_or("-- unknown type");
+            let effective_type = change.new_type.as_deref().or(change.old_type.as_deref());
             let nullable = match change.new_nullable {
-                Some(true) => "",
+                Some(true) => " NULL",
                 Some(false) => " NOT NULL",
                 None => "",
             };
 
             match dialect {
                 SqlDialect::MySql => {
-                    output.push_str(&format!(
-                        "ALTER TABLE {} MODIFY COLUMN {} {}{};\n",
-                        quote_ident(dialect, &modification.table_name),
-                        quote_identifier(dialect, &change.name),
-                        new_type,
-                        nullable
-                    ));
+                    if let Some(col_type) = effective_type {
+                        output.push_str(&format!(
+                            "ALTER TABLE {} MODIFY COLUMN {} {}{};\n",
+                            quote_ident(dialect, &modification.table_name),
+                            quote_identifier(dialect, &change.name),
+                            col_type,
+                            nullable
+                        ));
+                    } else {
+                        output.push_str(&format!(
+                            "-- Manual migration required: change nullability of {}.{} (column type required by MySQL MODIFY COLUMN)\n",
+                            modification.table_name, change.name
+                        ));
+                    }
                 }
                 SqlDialect::Postgres => {
                     // PostgreSQL uses separate commands for type and nullability
-                    if change.new_type.is_some() {
+                    if let Some(new_type) = change.new_type.as_deref() {
                         output.push_str(&format!(
                             "ALTER TABLE {} ALTER COLUMN {} TYPE {};\n",
                             quote_ident(dialect, &modification.table_name),
@@ -172,19 +185,36 @@ pub fn format_sql(result: &DiffResult, dialect: SqlDialect) -> String {
                     ));
                 }
                 SqlDialect::Mssql => {
-                    output.push_str(&format!(
-                        "ALTER TABLE {} ALTER COLUMN {} {}{};\n",
-                        quote_ident(dialect, &modification.table_name),
-                        quote_identifier(dialect, &change.name),
-                        new_type,
-                        nullable
-                    ));
+                    if let Some(col_type) = effective_type {
+                        output.push_str(&format!(
+                            "ALTER TABLE {} ALTER COLUMN {} {}{};\n",
+                            quote_ident(dialect, &modification.table_name),
+                            quote_identifier(dialect, &change.name),
+                            col_type,
+                            nullable
+                        ));
+                    } else {
+                        output.push_str(&format!(
+                            "-- Manual migration required: change nullability of {}.{} (column type required by MSSQL ALTER COLUMN)\n",
+                            modification.table_name, change.name
+                        ));
+                    }
                 }
             }
         }
 
         // Add foreign keys
         for fk in &modification.fks_added {
+            if dialect == SqlDialect::Sqlite {
+                output.push_str(&format!(
+                    "-- SQLite does not support ALTER TABLE ADD FOREIGN KEY; table recreation required for {} ({}) -> {} ({})\n",
+                    modification.table_name,
+                    fk.columns.join(", "),
+                    fk.referenced_table,
+                    fk.referenced_columns.join(", ")
+                ));
+                continue;
+            }
             let fk_cols = quote_cols(dialect, &fk.columns);
             let ref_cols = quote_cols(dialect, &fk.referenced_columns);
 
@@ -324,10 +354,16 @@ pub fn format_sql(result: &DiffResult, dialect: SqlDialect) -> String {
                     ));
                 }
                 SqlDialect::Postgres | SqlDialect::Mssql => {
+                    let bare_table = modification
+                        .table_name
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(&modification.table_name);
+                    let pk_constraint = format!("{bare_table}_pkey");
                     output.push_str(&format!(
-                        "ALTER TABLE {} DROP CONSTRAINT IF EXISTS {}_pkey;\n",
+                        "ALTER TABLE {} DROP CONSTRAINT IF EXISTS {};\n",
                         quote_ident(dialect, &modification.table_name),
-                        modification.table_name
+                        quote_identifier(dialect, &pk_constraint)
                     ));
                 }
                 SqlDialect::Sqlite => {

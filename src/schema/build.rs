@@ -7,7 +7,9 @@
 //! the same loop.
 
 use super::{Schema, SchemaBuilder};
-use crate::parser::{determine_buffer_size, Parser, SqlDialect, StatementType};
+use crate::parser::{
+    determine_buffer_size, Parser, ParserEvent, RowFlow, SqlDialect, StatementType,
+};
 use crate::splitter::open_input_opt_progress;
 use std::path::Path;
 
@@ -63,9 +65,17 @@ impl Schema {
         let mut parser = Parser::with_dialect(reader, buffer_size, dialect);
         let mut builder = SchemaBuilder::new();
 
-        while let Some(stmt) = parser.read_statement()? {
-            builder.ingest_statement(&stmt, dialect);
-        }
+        // Stream via `visit_events` so multi-GB PostgreSQL COPY blocks and huge
+        // INSERT statements are skipped on the fly without whole-block RAM
+        // buffering.
+        parser.visit_events(|event| match event {
+            ParserEvent::Statement(stmt) => {
+                builder.ingest_statement(stmt, dialect);
+                Ok(RowFlow::Continue)
+            }
+            ParserEvent::CopyStart(_) | ParserEvent::InsertRow { .. } => Ok(RowFlow::SkipStatement),
+            _ => Ok(RowFlow::Continue),
+        })?;
 
         Ok(builder.build())
     }

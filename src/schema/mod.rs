@@ -106,10 +106,13 @@ impl ColumnType {
             | "ntext" => ColumnType::Text,
             // Decimal types (all dialects)
             "decimal" | "numeric" | "float" | "double" | "double precision" | "real" | "float4"
-            | "float8" | "money" => ColumnType::Decimal,
+            | "float8" | "money" | "smallmoney" => ColumnType::Decimal,
             // Date/time types (all dialects)
             "date"
             | "datetime"
+            | "datetime2"
+            | "datetimeoffset"
+            | "smalldatetime"
             | "timestamp"
             | "time"
             | "year"
@@ -131,14 +134,18 @@ impl ColumnType {
             "bit" if type_lower.trim() == "bit" => ColumnType::Bool,
             // Binary types
             "binary" | "varbinary" | "blob" | "bytea" => {
-                // Could be UUID if binary(16)
-                if type_lower.contains("16") {
+                // Treat exact `binary(16)` / `varbinary(16)` as UUID, not `varbinary(160)`
+                let is_len_16 = type_lower
+                    .split_once('(')
+                    .and_then(|(_, rest)| rest.split_once(')'))
+                    .is_some_and(|(param, _)| param.trim() == "16");
+                if is_len_16 && matches!(base_type.as_str(), "binary" | "varbinary") {
                     ColumnType::Uuid
                 } else {
                     ColumnType::Other(type_str.to_string())
                 }
             }
-            "uuid" => ColumnType::Uuid,
+            "uuid" | "uniqueidentifier" => ColumnType::Uuid,
             _ => ColumnType::Other(type_str.to_string()),
         }
     }
@@ -344,21 +351,51 @@ impl Schema {
 
     /// Resolve all foreign key references to table IDs
     pub fn resolve_foreign_keys(&mut self) {
-        let table_ids: AHashMap<String, TableId> = self.tables.clone();
+        let mut lower_ids: AHashMap<String, TableId> = AHashMap::with_capacity(self.tables.len());
+        let mut bare_ids: AHashMap<String, Option<TableId>> =
+            AHashMap::with_capacity(self.tables.len());
+        let mut pk_col_names: Vec<Vec<String>> = Vec::with_capacity(self.table_schemas.len());
+
+        for table in &self.table_schemas {
+            let lower = table.name.to_lowercase();
+            lower_ids.insert(lower.clone(), table.id);
+
+            let bare = lower.rsplit('.').next().unwrap_or(&lower).to_string();
+            bare_ids
+                .entry(bare)
+                .and_modify(|slot| *slot = None) // ambiguous across schemas
+                .or_insert(Some(table.id));
+
+            let pks: Vec<String> = table
+                .primary_key
+                .iter()
+                .filter_map(|&cid| table.column(cid).map(|c| c.name.clone()))
+                .collect();
+            pk_col_names.push(pks);
+        }
 
         for table in &mut self.table_schemas {
             for fk in &mut table.foreign_keys {
-                fk.referenced_table_id = table_ids
-                    .get(&fk.referenced_table)
-                    .or_else(|| {
-                        // Case-insensitive fallback
-                        let lower = fk.referenced_table.to_lowercase();
-                        table_ids
-                            .iter()
-                            .find(|(k, _)| k.to_lowercase() == lower)
-                            .map(|(_, v)| v)
+                let resolved = self.tables.get(&fk.referenced_table).copied().or_else(|| {
+                    let lower = fk.referenced_table.to_lowercase();
+                    lower_ids.get(&lower).copied().or_else(|| {
+                        let bare = lower.rsplit('.').next().unwrap_or(&lower);
+                        bare_ids.get(bare).copied().flatten()
                     })
-                    .copied();
+                });
+                fk.referenced_table_id = resolved;
+
+                // When `REFERENCES parent` omits the column list, SQL defaults
+                // to the parent table's primary key columns.
+                if fk.referenced_columns.is_empty() {
+                    if let Some(ref_id) = resolved {
+                        if let Some(pks) = pk_col_names.get(ref_id.0 as usize) {
+                            if !pks.is_empty() {
+                                fk.referenced_columns = pks.clone();
+                            }
+                        }
+                    }
+                }
             }
         }
     }

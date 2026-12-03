@@ -109,11 +109,17 @@ impl<'a> CopyParser<'a> {
                 super::mysql_insert::build_col_to_value(&self.column_order, schema.columns.len());
         }
 
-        // An empty line is a legitimate single empty-string value only for a
-        // one-column table; for anything else it's padding and is skipped.
-        self.table_schema
-            .map(|s| s.columns.len() == 1)
-            .unwrap_or(false)
+        // An empty line is a legitimate single empty-string value only when the
+        // COPY statement targets exactly one column; otherwise it is padding.
+        if !self.column_order.is_empty() {
+            self.column_order.len() == 1
+        } else if !self.column_names.is_empty() {
+            self.column_names.len() == 1
+        } else {
+            self.table_schema
+                .map(|s| s.columns.len() == 1)
+                .unwrap_or(false)
+        }
     }
 
     /// Parse all rows from the COPY data block, collecting them into a `Vec`.
@@ -362,6 +368,35 @@ pub fn decode_copy_escapes(field: &[u8]) -> Vec<u8> {
                     i += 1 + consumed;
                     continue;
                 }
+                b'x' => {
+                    // Hex escape (\xH or \xHH, 1 or 2 hex digits).
+                    let mut val = 0u8;
+                    let mut consumed = 0;
+                    while consumed < 2 {
+                        match field.get(i + 2 + consumed) {
+                            Some(&d @ b'0'..=b'9') => {
+                                val = val * 16 + (d - b'0');
+                                consumed += 1;
+                            }
+                            Some(&d @ b'a'..=b'f') => {
+                                val = val * 16 + (d - b'a' + 10);
+                                consumed += 1;
+                            }
+                            Some(&d @ b'A'..=b'F') => {
+                                val = val * 16 + (d - b'A' + 10);
+                                consumed += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    if consumed > 0 {
+                        out.push(val);
+                        i += 2 + consumed;
+                        continue;
+                    }
+                    out.push(b'\\');
+                    out.push(b'x');
+                }
                 // Unknown escape (including the `\N` NULL marker): keep the
                 // backslash and the following byte.
                 _ => {
@@ -411,17 +446,95 @@ fn is_canonical_int(s: &str) -> bool {
 
 /// Parse column list from COPY header
 pub fn parse_copy_columns(header: &str) -> Vec<String> {
-    // COPY table_name (col1, col2, ...) FROM stdin;
-    if let Some(start) = header.find('(') {
-        if let Some(end) = header.find(')') {
-            let cols = &header[start + 1..end];
-            return cols
-                .split(',')
-                .map(|c| c.trim().trim_matches('"').to_string())
-                .collect();
+    // COPY table_name (col1, col2, ...) FROM stdin [WITH (...)];
+    // Only inspect the portion before `FROM` so `WITH (FORMAT text)` is not
+    // mistaken for a column list.
+    let before_from = find_from_keyword_outside_quotes(header)
+        .map(|pos| &header[..pos])
+        .unwrap_or(header);
+
+    if let Some(start) = before_from.find('(') {
+        if let Some(end) = before_from[start + 1..].rfind(')') {
+            let cols = &before_from[start + 1..start + 1 + end];
+            return split_copy_column_list(cols);
         }
     }
     Vec::new()
+}
+
+fn find_from_keyword_outside_quotes(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut in_double = false;
+    while i < bytes.len() {
+        if in_double {
+            if bytes[i] == b'"' {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_double = true;
+            i += 1;
+            continue;
+        }
+        if i + 4 <= bytes.len() && bytes[i..i + 4].eq_ignore_ascii_case(b"FROM") {
+            let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+            let after_ok = i + 4 == bytes.len()
+                || (!bytes[i + 4].is_ascii_alphanumeric() && bytes[i + 4] != b'_');
+            if before_ok && after_ok {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_copy_column_list(cols: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = cols.as_bytes();
+    let mut i = 0;
+    let mut start = 0;
+    let mut in_double = false;
+    while i < bytes.len() {
+        if in_double {
+            if bytes[i] == b'"' {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+        } else if bytes[i] == b'"' {
+            in_double = true;
+        } else if bytes[i] == b',' {
+            push_copy_col(&mut out, &cols[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < cols.len() {
+        push_copy_col(&mut out, &cols[start..]);
+    }
+    out
+}
+
+fn push_copy_col(out: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+        out.push(trimmed[1..trimmed.len() - 1].replace("\"\"", "\""));
+    } else {
+        out.push(trimmed.to_string());
+    }
 }
 
 /// Parse all rows from a PostgreSQL COPY data block

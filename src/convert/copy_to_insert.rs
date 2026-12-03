@@ -41,24 +41,30 @@ pub fn parse_copy_header(stmt: &str) -> Option<CopyHeader> {
 
     static RE_COPY: Lazy<Regex> = Lazy::new(|| {
         // Pattern: COPY [ONLY] [schema.]table [(columns)] FROM stdin
-        // Schema and table can be quoted with double quotes
+        // Schema and table can be double-quoted (with any non-quote chars or `""`)
+        // or unquoted identifiers.
         Regex::new(
-            r#"(?i)^\s*COPY\s+(?:ONLY\s+)?(?:"?(\w+)"?\.)?["]?(\w+)["]?\s*(?:\(([^)]+)\))?\s+FROM\s+stdin"#
-        ).unwrap()
+            r#"(?i)^\s*COPY\s+(?:ONLY\s+)?(?:("(?:[^"]|"")*"|\w+)\s*\.\s*)?("(?:[^"]|"")*"|\w+)\s*(?:\(([^)]+)\))?\s+FROM\s+stdin"#,
+        )
+        .unwrap()
     });
 
     let caps = RE_COPY.captures(&stmt)?;
 
-    let schema = caps.get(1).map(|m| m.as_str().to_string());
-    let table = caps.get(2)?.as_str().to_string();
+    let unquote = |s: &str| {
+        let t = s.trim();
+        if t.starts_with('"') && t.ends_with('"') && t.len() >= 2 {
+            t[1..t.len() - 1].replace("\"\"", "\"")
+        } else {
+            t.to_string()
+        }
+    };
+
+    let schema = caps.get(1).map(|m| unquote(m.as_str()));
+    let table = unquote(caps.get(2)?.as_str());
     let columns = caps
         .get(3)
-        .map(|m| {
-            m.as_str()
-                .split(',')
-                .map(|c| c.trim().trim_matches('"').trim_matches('`').to_string())
-                .collect()
-        })
+        .map(|m| split_copy_columns(m.as_str()))
         .unwrap_or_default();
 
     Some(CopyHeader {
@@ -66,6 +72,49 @@ pub fn parse_copy_header(stmt: &str) -> Option<CopyHeader> {
         table,
         columns,
     })
+}
+
+fn split_copy_columns(cols: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = cols.as_bytes();
+    let mut i = 0;
+    let mut start = 0;
+    let mut in_double = false;
+    while i < bytes.len() {
+        if in_double {
+            if bytes[i] == b'"' {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+        } else if bytes[i] == b'"' {
+            in_double = true;
+        } else if bytes[i] == b',' {
+            push_col(&mut out, &cols[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < cols.len() {
+        push_col(&mut out, &cols[start..]);
+    }
+    out
+}
+
+fn push_col(out: &mut Vec<String>, raw: &str) {
+    let t = raw.trim();
+    if t.is_empty() {
+        return;
+    }
+    if t.starts_with('"') && t.ends_with('"') && t.len() >= 2 {
+        out.push(t[1..t.len() - 1].replace("\"\"", "\""));
+    } else if t.starts_with('`') && t.ends_with('`') && t.len() >= 2 {
+        out.push(t[1..t.len() - 1].replace("``", "`"));
+    } else {
+        out.push(t.to_string());
+    }
 }
 
 /// Convert a COPY data block to INSERT statements

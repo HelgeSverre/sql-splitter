@@ -238,11 +238,8 @@ impl QueryEngine {
                         format!("<blob {} bytes>", b.len())
                     }
                     Ok(duckdb::types::ValueRef::Decimal(d)) => d.to_string(),
-                    Ok(duckdb::types::ValueRef::Timestamp(_, ts)) => {
-                        // Convert timestamp to readable format
-                        // DuckDB timestamps are microseconds since epoch
-                        let secs = ts / 1_000_000;
-                        let nanos = ((ts % 1_000_000) * 1000) as u32;
+                    Ok(duckdb::types::ValueRef::Timestamp(unit, ts)) => {
+                        let (secs, nanos) = timestamp_to_secs_nanos(unit, ts);
                         if let Some(dt) = chrono::DateTime::from_timestamp(secs, nanos) {
                             dt.format("%Y-%m-%d %H:%M:%S").to_string()
                         } else {
@@ -259,15 +256,18 @@ impl QueryEngine {
                             days.to_string()
                         }
                     }
-                    Ok(duckdb::types::ValueRef::Time64(_, micros)) => {
-                        let secs = (micros / 1_000_000) as u32;
-                        let nanos = ((micros % 1_000_000) * 1000) as u32;
-                        if let Some(time) =
-                            chrono::NaiveTime::from_num_seconds_from_midnight_opt(secs, nanos)
-                        {
+                    Ok(duckdb::types::ValueRef::Time64(unit, val)) => {
+                        let (secs, nanos) = timestamp_to_secs_nanos(unit, val);
+                        if let (Ok(s), Some(time)) = (
+                            u32::try_from(secs),
+                            u32::try_from(secs).ok().and_then(|s| {
+                                chrono::NaiveTime::from_num_seconds_from_midnight_opt(s, nanos)
+                            }),
+                        ) {
+                            let _ = s;
                             time.format("%H:%M:%S").to_string()
                         } else {
-                            micros.to_string()
+                            val.to_string()
                         }
                     }
                     Ok(other) => format!("{:?}", other),
@@ -357,6 +357,28 @@ pub(crate) fn is_missing_table_error(error: &duckdb::Error) -> bool {
         duckdb::Error::DuckDBFailure(_, Some(message))
             if message.starts_with("Catalog Error: Table with name ")
     )
+}
+
+/// Convert a DuckDB timestamp/time value in the given [`duckdb::types::TimeUnit`]
+/// into `(seconds, nanoseconds)` with `0 <= nanoseconds < 1_000_000_000`,
+/// using Euclidean division so pre-1970 negative timestamps work properly.
+fn timestamp_to_secs_nanos(unit: duckdb::types::TimeUnit, value: i64) -> (i64, u32) {
+    use duckdb::types::TimeUnit;
+    match unit {
+        TimeUnit::Second => (value, 0),
+        TimeUnit::Millisecond => (
+            value.div_euclid(1_000),
+            (value.rem_euclid(1_000) * 1_000_000) as u32,
+        ),
+        TimeUnit::Microsecond => (
+            value.div_euclid(1_000_000),
+            (value.rem_euclid(1_000_000) * 1_000) as u32,
+        ),
+        TimeUnit::Nanosecond => (
+            value.div_euclid(1_000_000_000),
+            value.rem_euclid(1_000_000_000) as u32,
+        ),
+    }
 }
 
 pub fn should_use_disk_mode(file_size: u64) -> bool {

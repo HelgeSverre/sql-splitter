@@ -328,6 +328,7 @@ pub fn run(config: ShardConfig) -> anyhow::Result<ShardStats> {
                         classification,
                         tenant_col_idx,
                         &tenant_pk_value,
+                        &config.tenant_value,
                         &runtimes,
                         &cyclic_set,
                         &table_id,
@@ -552,8 +553,12 @@ fn find_tenant_root_tables(
 
     for table in graph.schema.iter() {
         let lower_name = table.name.to_lowercase();
+        let bare_name = lower_name.rsplit('.').next().unwrap_or(&lower_name);
 
-        if explicit_roots.contains(&lower_name) || table.get_column(tenant_column).is_some() {
+        if explicit_roots.contains(&lower_name)
+            || explicit_roots.contains(bare_name)
+            || table.get_column(tenant_column).is_some()
+        {
             roots.insert(table.id);
         }
     }
@@ -689,22 +694,32 @@ fn should_include_row(
     classification: ShardTableClassification,
     tenant_column_index: Option<usize>,
     tenant_value: &PkValue,
+    raw_tenant_value: &str,
     runtimes: &AHashMap<TableId, TableRuntime>,
     cyclic_set: &AHashSet<TableId>,
     current_table_id: &TableId,
 ) -> bool {
     match classification {
         ShardTableClassification::TenantRoot => {
-            // Check tenant column value using column_map for correct mapping
+            // Check tenant column value using column_map for correct mapping.
+            // Also match Text(raw_tenant_value) when a VARCHAR/TEXT tenant
+            // column holds numeric-looking IDs like `'12345'`.
             if let Some(idx) = tenant_column_index {
                 if let Some(val) = row.get_column_value(idx) {
-                    return val == tenant_value;
+                    if val == tenant_value {
+                        return true;
+                    }
+                    if let PkValue::Text(s) = val {
+                        return s.as_ref() == raw_tenant_value;
+                    }
                 }
             }
             false
         }
         ShardTableClassification::TenantDependent => {
-            // Check if any FK points to a selected row
+            // Check if any tenant-scoped FK points to a selected row.
+            // Exclude Lookup/Global parents (e.g. `countries`) so a shared
+            // lookup FK never leaks rows belonging to other tenants.
             for (fk_ref, fk_tuple) in row.fk_values() {
                 if let Some(fk) = table_schema.foreign_keys.get(fk_ref.fk_index as usize) {
                     if let Some(parent_id) = fk.referenced_table_id {
@@ -715,6 +730,12 @@ fn should_include_row(
                         }
 
                         if let Some(parent_runtime) = runtimes.get(&parent_id) {
+                            if matches!(
+                                parent_runtime.classification,
+                                ShardTableClassification::Lookup | ShardTableClassification::System
+                            ) {
+                                continue;
+                            }
                             if parent_runtime.pk_set.contains(fk_tuple) {
                                 return true;
                             }
@@ -725,11 +746,18 @@ fn should_include_row(
             false
         }
         ShardTableClassification::Junction => {
-            // Include if ANY FK points to a selected row
+            // Include if ANY tenant-scoped FK points to a selected row
+            // (skip Lookup/System parents to avoid leaking other tenants).
             for (fk_ref, fk_tuple) in row.fk_values() {
                 if let Some(fk) = table_schema.foreign_keys.get(fk_ref.fk_index as usize) {
                     if let Some(parent_id) = fk.referenced_table_id {
                         if let Some(parent_runtime) = runtimes.get(&parent_id) {
+                            if matches!(
+                                parent_runtime.classification,
+                                ShardTableClassification::Lookup | ShardTableClassification::System
+                            ) {
+                                continue;
+                            }
                             if parent_runtime.pk_set.contains(fk_tuple) {
                                 return true;
                             }

@@ -163,11 +163,16 @@ fn format_value_for_sql(value: &ParsedValue) -> String {
         }
         ParsedValue::Other(raw) => {
             let s = String::from_utf8_lossy(raw);
-            // Try to parse as float
-            if s.parse::<f64>().is_ok() {
-                s.to_string()
+            let trimmed = s.trim();
+            // Emit finite floats and boolean/DEFAULT keywords unquoted; quote
+            // everything else (including `inf`/`nan` which parse as f64).
+            if trimmed.eq_ignore_ascii_case("TRUE")
+                || trimmed.eq_ignore_ascii_case("FALSE")
+                || trimmed.eq_ignore_ascii_case("DEFAULT")
+                || trimmed.parse::<f64>().is_ok_and(|v| v.is_finite())
+            {
+                trimmed.to_string()
             } else {
-                // Treat as text
                 let escaped = s.replace('\'', "''");
                 format!("'{}'", escaped)
             }

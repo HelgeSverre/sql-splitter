@@ -525,11 +525,19 @@ fn self_referential_table_renders_a_deferred_fk_across_dialects() {
             Some(SqlDialect::Postgres),
             OutputMode::SchemaOnly,
         );
-        // The self-FK is emitted as a trailing ALTER TABLE (deferred so the rows
-        // can exist first) and still references the present `nodes` table.
-        assert!(
-            sql.contains("ALTER TABLE") && sql.contains("FOREIGN KEY"),
-            "{target:?} did not defer the self FK: {sql}"
-        );
+        // SQLite does not support `ALTER TABLE ... ADD FOREIGN KEY`, so it
+        // emits the self-FK inline inside CREATE TABLE; other dialects emit a
+        // trailing ALTER TABLE.
+        if target == SqlDialect::Sqlite {
+            assert!(
+                !sql.contains("ALTER TABLE") && sql.contains("FOREIGN KEY"),
+                "{target:?} should render inline FK without ALTER TABLE: {sql}"
+            );
+        } else {
+            assert!(
+                sql.contains("ALTER TABLE") && sql.contains("FOREIGN KEY"),
+                "{target:?} did not defer the self FK: {sql}"
+            );
+        }
     }
 }

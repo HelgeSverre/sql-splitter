@@ -467,31 +467,31 @@ impl Splitter {
         // Track the last COPY table for PostgreSQL COPY data blocks
         let mut last_copy_table: Option<String> = None;
 
-        while let Some(stmt) = parser.read_statement()? {
-            let (stmt_type, mut table_name) =
-                Parser::<&[u8]>::parse_statement_with_dialect(&stmt, dialect);
+        loop {
+            // Check BEFORE `read_statement()` whether the parser is about to
+            // return a PostgreSQL COPY data block. That way COPY rows whose
+            // first line begins with SQL keywords (or whose `\.` sits at EOF
+            // without a trailing newline) are always associated with their
+            // COPY header rather than misclassified.
+            let reading_copy_data = parser.in_copy_data();
+            let Some(stmt) = parser.read_statement()? else {
+                break;
+            };
 
-            // Track COPY statements for data association
-            if stmt_type == StatementType::Copy {
-                last_copy_table = Some(table_name.clone());
-            }
-
-            // Handle PostgreSQL COPY data blocks - associate with last COPY table
-            let is_copy_data = if stmt_type == StatementType::Unknown && last_copy_table.is_some() {
-                // Check if this looks like COPY data (ends with \.\n)
-                if stmt.ends_with(b"\\.\n") || stmt.ends_with(b"\\.\r\n") {
-                    // Safe: we just checked is_some() above
-                    if let Some(copy_table) = last_copy_table.take() {
-                        table_name = copy_table;
-                        true
-                    } else {
-                        false
-                    }
+            let (stmt_type, table_name, is_copy_data) = if reading_copy_data {
+                if let Some(copy_table) = last_copy_table.take() {
+                    (StatementType::Copy, copy_table, true)
                 } else {
-                    false
+                    continue;
                 }
             } else {
-                false
+                let (st, tbl) = Parser::<&[u8]>::parse_statement_with_dialect(&stmt, dialect);
+                if st == StatementType::Copy && parser.in_copy_data() {
+                    last_copy_table = Some(tbl.clone());
+                } else {
+                    last_copy_table = None;
+                }
+                (st, tbl, false)
             };
 
             if !is_copy_data && (stmt_type == StatementType::Unknown || table_name.is_empty()) {
@@ -529,16 +529,29 @@ impl Splitter {
             if let Some(w) = writers.as_mut() {
                 // For MSSQL, add a semicolon when the statement doesn't already
                 // end with one (GO is the batch separator, but we need `;` for
-                // re-parsing). Other dialects add no suffix.
+                // re-parsing). If the last line has a `--` comment, put `;` on
+                // a new line so the comment does not swallow it.
                 let suffix: &[u8] = if self.config.dialect == SqlDialect::Mssql {
-                    let last = stmt
+                    let trimmed_end = stmt
                         .iter()
-                        .rev()
-                        .find(|&&b| b != b'\n' && b != b'\r' && b != b' ' && b != b'\t');
-                    if last != Some(&b';') {
-                        b";"
-                    } else {
+                        .rposition(|&b| !matches!(b, b'\n' | b'\r' | b' ' | b'\t'))
+                        .map(|p| p + 1)
+                        .unwrap_or(0);
+                    let trimmed = &stmt[..trimmed_end];
+                    if trimmed.last() == Some(&b';') {
                         b""
+                    } else {
+                        let last_line_start = trimmed
+                            .iter()
+                            .rposition(|&b| b == b'\n')
+                            .map(|p| p + 1)
+                            .unwrap_or(0);
+                        let last_line = &trimmed[last_line_start..];
+                        if memchr::memmem::find(last_line, b"--").is_some() {
+                            b"\n;"
+                        } else {
+                            b";"
+                        }
                     }
                 } else {
                     b""

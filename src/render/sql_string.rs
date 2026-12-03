@@ -61,6 +61,7 @@ fn escape_into<E>(
             (SqlDialect::MySql, b'\n') => Some(b"\\n"),
             (SqlDialect::MySql, b'\r') => Some(b"\\r"),
             (SqlDialect::MySql, b'\t') => Some(b"\\t"),
+            (SqlDialect::MySql, 0x00) => Some(b"\\0"),
             (SqlDialect::Postgres, b'\\') if pg_escape => Some(b"\\\\"),
             (_, b'\'') => Some(b"''"),
             _ => None,

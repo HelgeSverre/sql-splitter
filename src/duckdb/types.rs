@@ -152,9 +152,9 @@ impl TypeConverter {
 
     /// Handle parameterized types like VARCHAR(255), DECIMAL(10,2), etc.
     fn convert_parameterized(type_str: &str) -> String {
-        // Pattern for types with parameters
+        // Pattern for types with parameters (supports multi-word names such as CHARACTER VARYING)
         static RE_PARAMETERIZED: Lazy<Regex> =
-            Lazy::new(|| Regex::new(r"^(\w+)\s*\(([^)]+)\)(.*)$").unwrap());
+            Lazy::new(|| Regex::new(r"^([A-Z0-9]+(?:\s+[A-Z0-9]+)*)\s*\(([^)]+)\)(.*)$").unwrap());
 
         if let Some(caps) = RE_PARAMETERIZED.captures(type_str) {
             let base_type = caps.get(1).map(|m| m.as_str()).unwrap_or("");
@@ -203,12 +203,12 @@ impl TypeConverter {
                 }
 
                 // String types - preserve length
-                "CHAR" | "CHARACTER" => {
+                "CHAR" | "CHARACTER" | "NCHAR" => {
                     return format!("VARCHAR({})", params);
                 }
-                "VARCHAR" | "CHARACTER VARYING" => {
-                    // Handle MSSQL VARCHAR(MAX)
-                    if params.to_uppercase() == "MAX" {
+                "VARCHAR" | "CHARACTER VARYING" | "NVARCHAR" => {
+                    // Handle MSSQL VARCHAR(MAX) / NVARCHAR(MAX)
+                    if params.eq_ignore_ascii_case("MAX") {
                         return "TEXT".to_string();
                     }
                     return format!("VARCHAR({})", params);
@@ -239,9 +239,20 @@ impl TypeConverter {
                 }
                 "DOUBLE" => return "DOUBLE".to_string(),
 
-                // Time types with precision - DuckDB supports them
-                "TIME" => return "TIME".to_string(),
-                "TIMESTAMP" | "DATETIME" => return "TIMESTAMP".to_string(),
+                // Time types with precision - preserve WITH TIME ZONE
+                "TIME" => {
+                    if suffix.contains("WITH TIME ZONE") {
+                        return "TIMETZ".to_string();
+                    }
+                    return "TIME".to_string();
+                }
+                "TIMESTAMP" | "DATETIME" | "DATETIME2" => {
+                    if suffix.contains("WITH TIME ZONE") {
+                        return "TIMESTAMPTZ".to_string();
+                    }
+                    return "TIMESTAMP".to_string();
+                }
+                "DATETIMEOFFSET" => return "TIMESTAMPTZ".to_string(),
 
                 // BIT fields
                 "BIT" => {
@@ -256,18 +267,6 @@ impl TypeConverter {
 
                 // SET - convert to VARCHAR
                 "SET" => return "VARCHAR".to_string(),
-
-                // MSSQL NVARCHAR/NCHAR - treat like VARCHAR
-                "NVARCHAR" => {
-                    if params.to_uppercase() == "MAX" {
-                        return "TEXT".to_string();
-                    }
-                    return format!("VARCHAR({})", params);
-                }
-                "NCHAR" => return format!("VARCHAR({})", params),
-
-                // MSSQL DATETIME2(precision)
-                "DATETIME2" => return "TIMESTAMP".to_string(),
 
                 _ => return type_str.to_string(),
             };

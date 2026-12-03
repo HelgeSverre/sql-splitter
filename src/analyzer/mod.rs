@@ -81,25 +81,78 @@ impl Analyzer {
         let reader: Box<dyn Read> = open_input_opt_progress(&self.input_file, progress_fn)?;
 
         let mut parser = Parser::with_dialect(reader, buffer_size, dialect);
+        let mut active_copy_table: Option<String> = None;
+        let mut active_insert_table: Option<String> = None;
 
-        while let Some(stmt) = parser.read_statement()? {
-            let (stmt_type, table_name) =
-                Parser::<&[u8]>::parse_statement_with_dialect(&stmt, dialect);
-
-            if stmt_type == StatementType::Unknown || table_name.is_empty() {
-                continue;
+        // Stream via `visit_events` so PostgreSQL COPY data blocks are counted
+        // without buffering multi-GB blocks in RAM.
+        parser.visit_events(|event| {
+            match event {
+                crate::parser::ParserEvent::Statement(stmt) => {
+                    active_copy_table = None;
+                    active_insert_table = None;
+                    let (stmt_type, table_name) =
+                        Parser::<&[u8]>::parse_statement_with_dialect(stmt, dialect);
+                    if stmt_type != StatementType::Unknown && !table_name.is_empty() {
+                        self.update_stats(&table_name, stmt_type, stmt.len() as u64);
+                    }
+                }
+                crate::parser::ParserEvent::InsertRow {
+                    header,
+                    row,
+                    first_in_statement,
+                } => {
+                    if first_in_statement {
+                        let (stmt_type, table_name) =
+                            Parser::<&[u8]>::parse_statement_with_dialect(header, dialect);
+                        if stmt_type == StatementType::Insert && !table_name.is_empty() {
+                            self.update_stats(
+                                &table_name,
+                                StatementType::Insert,
+                                (header.len() + row.len()) as u64,
+                            );
+                            active_insert_table = Some(table_name);
+                        } else {
+                            active_insert_table = None;
+                        }
+                    } else if let Some(ref tbl) = active_insert_table {
+                        self.add_bytes(tbl, row.len() as u64);
+                    }
+                }
+                crate::parser::ParserEvent::CopyStart(header) => {
+                    active_insert_table = None;
+                    let (stmt_type, table_name) =
+                        Parser::<&[u8]>::parse_statement_with_dialect(header, dialect);
+                    if stmt_type == StatementType::Copy && !table_name.is_empty() {
+                        self.update_stats(&table_name, StatementType::Copy, header.len() as u64);
+                        active_copy_table = Some(table_name);
+                    } else {
+                        active_copy_table = None;
+                    }
+                }
+                crate::parser::ParserEvent::CopyRow(line) => {
+                    if let Some(ref tbl) = active_copy_table {
+                        // +1 for the newline delimiter stripped by visit_copy_data
+                        self.add_bytes(tbl, (line.len() + 1) as u64);
+                    }
+                }
+                crate::parser::ParserEvent::CopyEnd => {
+                    if let Some(tbl) = active_copy_table.take() {
+                        self.add_bytes(&tbl, 3); // "\\.\n"
+                    }
+                }
             }
-
-            self.update_stats(&table_name, stmt_type, stmt.len() as u64);
-        }
+            Ok(crate::parser::RowFlow::Continue)
+        })?;
 
         Ok(self.get_sorted_stats())
     }
 
     fn update_stats(&mut self, table_name: &str, stmt_type: StatementType, bytes: u64) {
+        let key = table_name.to_lowercase();
         let stats = self
             .stats
-            .entry(table_name.to_string())
+            .entry(key)
             .or_insert_with(|| TableStats::new(table_name.to_string()));
 
         stats.statement_count += 1;
@@ -112,9 +165,20 @@ impl Analyzer {
         }
     }
 
+    fn add_bytes(&mut self, table_name: &str, bytes: u64) {
+        let key = table_name.to_lowercase();
+        if let Some(stats) = self.stats.get_mut(&key) {
+            stats.total_bytes += bytes;
+        }
+    }
+
     fn get_sorted_stats(&self) -> Vec<TableStats> {
         let mut result: Vec<TableStats> = self.stats.values().cloned().collect();
-        result.sort_by_key(|s| std::cmp::Reverse(s.insert_count));
+        result.sort_by(|a, b| {
+            b.insert_count
+                .cmp(&a.insert_count)
+                .then_with(|| a.table_name.cmp(&b.table_name))
+        });
         result
     }
 }

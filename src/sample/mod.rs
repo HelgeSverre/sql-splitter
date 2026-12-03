@@ -197,8 +197,14 @@ pub fn run(config: SampleConfig) -> anyhow::Result<SampleStats> {
     // Initialize table runtimes with classification
     let mut runtimes: AHashMap<TableId, TableRuntime> = AHashMap::new();
     for table in graph.schema.iter() {
-        let classification =
-            determine_classification(&table.name, &graph, table.id, &yaml_config, &explicit_roots);
+        let classification = determine_classification(
+            &table.name,
+            &graph,
+            table.id,
+            &yaml_config,
+            &explicit_roots,
+            config.preserve_relations,
+        );
         let skip = should_skip_table(&table.name, &config, &yaml_config, classification);
 
         runtimes.insert(
@@ -383,6 +389,7 @@ fn determine_classification(
     table_id: TableId,
     yaml_config: &Option<SampleYamlConfig>,
     explicit_roots: &ahash::AHashSet<String>,
+    preserve_relations: bool,
 ) -> TableClassification {
     // Check explicit roots first
     if explicit_roots
@@ -400,12 +407,22 @@ fn determine_classification(
         }
     }
 
+    // When preserving FK relations, apply default classifier before the
+    // graph-root fallback so lookup tables (countries, currencies, roles) and
+    // system tables (migrations, jobs) without parent FKs are classified
+    // properly instead of as `Root`.
+    if preserve_relations {
+        let default_class = DefaultClassifier::classify(name);
+        if default_class != TableClassification::Normal {
+            return default_class;
+        }
+    }
+
     // Check if it's a graph root (no parents)
     if graph.parents[table_id.0 as usize].is_empty() {
         return TableClassification::Root;
     }
 
-    // Use default classifier
     DefaultClassifier::classify(name)
 }
 

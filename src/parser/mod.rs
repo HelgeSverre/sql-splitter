@@ -260,8 +260,15 @@ pub fn detect_dialect_from_file(path: &std::path::Path) -> anyhow::Result<Dialec
 
     let mut reader = crate::splitter::open_input(path)?;
     let mut buf = [0u8; 8192];
-    let n = reader.read(&mut buf)?;
-    Ok(detect_dialect(&buf[..n]))
+    let mut total = 0;
+    while total < buf.len() {
+        let n = reader.read(&mut buf[total..])?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    Ok(detect_dialect(&buf[..total]))
 }
 
 #[inline]
@@ -363,15 +370,21 @@ pub enum ContentFilter {
 
 // Word boundary before ON so index names ending in "on" (idx_position,
 // idx_created_on, ...) don't match the "on" inside the identifier.
-static CREATE_INDEX_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)\bON\s+`?([^\s`(;]+)`?").unwrap());
+// Handles optional PostgreSQL `ONLY` and schema-qualified quoted names like
+// `` `db`.`users` `` or `"public"."users"`.
+static CREATE_INDEX_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r#"(?i)\bON\s+(?:ONLY\s+)?((?:(?:`(?:[^`]|``)*`|"(?:[^"]|"")*"|[^\s`"(;.]+)\s*\.\s*)*(?:`(?:[^`]|``)*`|"(?:[^"]|"")*"|[^\s`"(;.]+))"#,
+    )
+    .unwrap()
+});
 
 // MSSQL CREATE INDEX: extracts table from ON [schema].[table] or ON [table]
 // Matches: ON [table], ON [dbo].[table], ON [db].[dbo].[table]
 // Captures the complete table reference before `(`.
 static CREATE_INDEX_MSSQL_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"(?i)ON\s+((?:(?:\[(?:[^\]]|\]\])*\]|[^\s.()]+)\s*\.\s*)*(?:\[(?:[^\]]|\]\])*\]|[^\s.()]+))",
+        r"(?i)\bON\s+((?:(?:\[(?:[^\]]|\]\])*\]|[^\s.()]+)\s*\.\s*)*(?:\[(?:[^\]]|\]\])*\]|[^\s.()]+))",
     )
     .unwrap()
 });
@@ -732,7 +745,7 @@ impl<R: Read> Parser<R> {
         let mut inside_backtick = false; // MySQL `identifier` quoting (bug #10)
         let mut escaped = false;
         let mut in_line_comment = false;
-        let mut in_block_comment = false; // /* ... */ (bug #5)
+        let mut block_comment_depth: usize = 0; // /* ... */ (nested in Postgres)
         let mut in_dollar_quote = false;
         let mut dollar_tag: Vec<u8> = Vec::new();
         let mut at_eof = false;
@@ -796,12 +809,26 @@ impl<R: Read> Parser<R> {
             'scan: while i < self.buf.len() {
                 let b = self.buf[i];
 
-                // Inside a /* */ block comment: only the closing */ ends it.
-                if in_block_comment {
+                // Inside a /* */ block comment: track nesting depth in Postgres.
+                if block_comment_depth > 0 {
+                    if is_postgres && b == b'/' {
+                        match self.peek2(i, b'*', at_eof) {
+                            Peek2::Hit => {
+                                block_comment_depth += 1;
+                                i += 2;
+                                continue;
+                            }
+                            Peek2::Miss => {
+                                i += 1;
+                                continue;
+                            }
+                            Peek2::NeedMore => break 'scan,
+                        }
+                    }
                     if b == b'*' {
                         match self.peek2(i, b'/', at_eof) {
                             Peek2::Hit => {
-                                in_block_comment = false;
+                                block_comment_depth -= 1;
                                 i += 2;
                                 continue;
                             }
@@ -897,6 +924,20 @@ impl<R: Read> Parser<R> {
                         i = j;
                         continue;
                     }
+                    // Check custom multi-byte delimiter (e.g. `DELIMITER //` or
+                    // `DELIMITER --`) BEFORE comment dispatch so `//` is not
+                    // swallowed by the `/` block-comment probe.
+                    if delim_len > 1 && b == delim0 {
+                        if i + delim_len <= self.buf.len() {
+                            if self.buf[i..i + delim_len] == self.current_delimiter[..delim_len] {
+                                let result = self.buf[start..i + delim_len].to_vec();
+                                self.buf_pos = i + delim_len;
+                                return Ok(Some(result));
+                            }
+                        } else if !at_eof {
+                            break 'scan;
+                        }
+                    }
                     // -- line comment
                     if b == b'-' {
                         match self.peek2(i, b'-', at_eof) {
@@ -950,7 +991,7 @@ impl<R: Read> Parser<R> {
                     if b == b'/' {
                         match self.peek2(i, b'*', at_eof) {
                             Peek2::Hit => {
-                                in_block_comment = true;
+                                block_comment_depth = 1;
                                 i += 2;
                                 continue;
                             }
@@ -966,28 +1007,43 @@ impl<R: Read> Parser<R> {
                 // PostgreSQL dollar-quoting (outside other quotes).
                 if is_postgres && !inside_single_quote && !inside_double_quote && !inside_backtick {
                     if b == b'$' && !in_dollar_quote {
-                        match self.buf[i + 1..].iter().position(|&c| c == b'$') {
-                            Some(end) => {
-                                let tag_bytes = &self.buf[i + 1..i + 1 + end];
-                                if is_valid_dollar_tag(tag_bytes) {
-                                    dollar_tag = tag_bytes.to_vec();
-                                    in_dollar_quote = true;
-                                    // Skip the whole opening $tag$ so its trailing
-                                    // $ is not re-read as a closer (bug #7).
-                                    i += end + 2;
-                                    continue;
-                                }
-                                // Not a valid tag: treat $ as an ordinary byte.
-                                i += 1;
-                                continue;
+                        // Scan only valid dollar-tag characters (`[A-Za-z_][A-Za-z0-9_]*`)
+                        // so a positional parameter (`$1`) or lone `$` fails
+                        // immediately without buffering the rest of the stream.
+                        let mut j = i + 1;
+                        let mut valid_tag = true;
+                        let mut closed = false;
+                        while j < self.buf.len() {
+                            let c = self.buf[j];
+                            if c == b'$' {
+                                closed = true;
+                                break;
                             }
-                            None if at_eof => {
-                                i += 1;
-                                continue;
+                            let ok = if j == i + 1 {
+                                c.is_ascii_alphabetic() || c == b'_'
+                            } else {
+                                c.is_ascii_alphanumeric() || c == b'_'
+                            };
+                            if !ok {
+                                valid_tag = false;
+                                break;
                             }
-                            // No closing $ yet — it may arrive in the next chunk.
-                            None => break 'scan,
+                            j += 1;
                         }
+                        if closed {
+                            dollar_tag.clear();
+                            dollar_tag.extend_from_slice(&self.buf[i + 1..j]);
+                            in_dollar_quote = true;
+                            i = j + 1;
+                            continue;
+                        }
+                        if !valid_tag || at_eof {
+                            i += 1;
+                            continue;
+                        }
+                        // Tag prefix is valid so far and we hit the end of `buf`:
+                        // fetch more bytes to see if a closing `$` arrives.
+                        break 'scan;
                     } else if b == b'$' && in_dollar_quote {
                         let tag_len = dollar_tag.len();
                         if i + 1 + tag_len < self.buf.len() {
@@ -1012,8 +1068,25 @@ impl<R: Read> Parser<R> {
 
                 if b == b'\'' && !inside_double_quote && !inside_backtick && !in_dollar_quote {
                     if inside_single_quote {
-                        inside_single_quote = false;
-                        in_escape_string = false;
+                        // Inside a PostgreSQL `E'...'` escape string, keep
+                        // `''` from clearing `in_escape_string`. For ordinary
+                        // strings, toggling off/on across `''` is equivalent
+                        // and avoids a `peek2` check on every closing quote.
+                        if in_escape_string {
+                            match self.peek2(i, b'\'', at_eof) {
+                                Peek2::Hit => {
+                                    i += 2;
+                                    continue;
+                                }
+                                Peek2::Miss => {
+                                    inside_single_quote = false;
+                                    in_escape_string = false;
+                                }
+                                Peek2::NeedMore => break 'scan,
+                            }
+                        } else {
+                            inside_single_quote = false;
+                        }
                     } else {
                         inside_single_quote = true;
                         // A PostgreSQL E'…' escape string: the quote is preceded
@@ -1455,20 +1528,35 @@ impl<R: Read> Parser<R> {
         let mut line_start = self.buf_pos;
 
         let mut inside_single_quote = false;
+        let mut inside_double_quote = false;
         let mut inside_bracket_quote = false;
         let mut in_line_comment = false;
-        let mut in_block_comment = false;
+        let mut block_comment_depth: usize = 0;
         let mut at_eof = false;
 
         loop {
             'scan: while i < self.buf.len() {
                 let b = self.buf[i];
 
-                if in_block_comment {
+                if block_comment_depth > 0 {
+                    if b == b'/' {
+                        match self.peek2(i, b'*', at_eof) {
+                            Peek2::Hit => {
+                                block_comment_depth += 1;
+                                i += 2;
+                                continue;
+                            }
+                            Peek2::Miss => {
+                                i += 1;
+                                continue;
+                            }
+                            Peek2::NeedMore => break 'scan,
+                        }
+                    }
                     if b == b'*' {
                         match self.peek2(i, b'/', at_eof) {
                             Peek2::Hit => {
-                                in_block_comment = false;
+                                block_comment_depth -= 1;
                                 i += 2;
                                 continue;
                             }
@@ -1487,6 +1575,25 @@ impl<R: Read> Parser<R> {
                     if b == b'\n' {
                         in_line_comment = false;
                         line_start = i + 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+
+                if inside_double_quote {
+                    if b == b'"' {
+                        match self.peek2(i, b'"', at_eof) {
+                            Peek2::Hit => {
+                                i += 2;
+                                continue;
+                            }
+                            Peek2::Miss => {
+                                inside_double_quote = false;
+                                i += 1;
+                                continue;
+                            }
+                            Peek2::NeedMore => break 'scan,
+                        }
                     }
                     i += 1;
                     continue;
@@ -1548,7 +1655,7 @@ impl<R: Read> Parser<R> {
                 if b == b'/' {
                     match self.peek2(i, b'*', at_eof) {
                         Peek2::Hit => {
-                            in_block_comment = true;
+                            block_comment_depth = 1;
                             i += 2;
                             continue;
                         }
@@ -1561,6 +1668,11 @@ impl<R: Read> Parser<R> {
                 }
                 if b == b'\'' {
                     inside_single_quote = true;
+                    i += 1;
+                    continue;
+                }
+                if b == b'"' {
+                    inside_double_quote = true;
                     i += 1;
                     continue;
                 }
@@ -1651,123 +1763,159 @@ impl<R: Read> Parser<R> {
             return (StatementType::Unknown, String::new());
         }
 
-        // Use stack-allocated buffer to avoid heap allocation in hot path
-        let mut upper_prefix = [0u8; 40];
-        let prefix_len = stmt.len().min(40);
-        for (i, &b) in stmt.iter().take(prefix_len).enumerate() {
-            upper_prefix[i] = b.to_ascii_uppercase();
-        }
-        let upper_prefix = &upper_prefix[..prefix_len];
-
-        // PostgreSQL COPY statement
-        if upper_prefix.starts_with(b"COPY ") {
-            if let Some(name) = extract_table_name_flexible(stmt, 4, dialect) {
-                return (StatementType::Copy, name);
-            }
-        }
-
-        let create_table_prefix_len = [
-            "CREATE TABLE",
-            "CREATE TEMP TABLE",
-            "CREATE TEMPORARY TABLE",
-            "CREATE UNLOGGED TABLE",
-            "CREATE GLOBAL TEMPORARY TABLE",
-            "CREATE LOCAL TEMPORARY TABLE",
-        ]
-        .iter()
-        .find_map(|prefix| {
-            upper_prefix
-                .starts_with(prefix.as_bytes())
-                .then_some(prefix.len())
-        });
-        if let Some(prefix_len) = create_table_prefix_len {
-            // Try fast extraction first
-            if let Some(name) = extract_table_name_flexible(stmt, prefix_len, dialect) {
-                return (StatementType::CreateTable, name);
-            }
-            // Fall back to flexible regex
-            if let Some(caps) = CREATE_TABLE_FLEXIBLE_RE.captures(stmt) {
-                if let Some(m) = caps.get(1) {
-                    return (
-                        StatementType::CreateTable,
-                        String::from_utf8_lossy(m.as_bytes()).into_owned(),
-                    );
-                }
-            }
-        }
-
-        if upper_prefix.starts_with(b"INSERT INTO") || upper_prefix.starts_with(b"INSERT ONLY") {
-            if let Some(name) = extract_table_name_flexible(stmt, 11, dialect) {
-                return (StatementType::Insert, name);
-            }
-            if let Some(caps) = INSERT_FLEXIBLE_RE.captures(stmt) {
-                if let Some(m) = caps.get(1) {
-                    return (
-                        StatementType::Insert,
-                        String::from_utf8_lossy(m.as_bytes()).into_owned(),
-                    );
-                }
-            }
-        }
-
-        if upper_prefix.starts_with(b"CREATE INDEX")
-            || upper_prefix.starts_with(b"CREATE UNIQUE")
-            || upper_prefix.starts_with(b"CREATE CLUSTERED")
-            || upper_prefix.starts_with(b"CREATE NONCLUSTER")
-        {
-            // For MSSQL, try the bracket-aware regex first
-            if dialect == SqlDialect::Mssql {
-                if let Some(caps) = CREATE_INDEX_MSSQL_RE.captures(stmt) {
-                    if let Some(m) = caps.get(1) {
-                        if let Some(name) = extract_table_name_flexible(m.as_bytes(), 0, dialect) {
-                            return (StatementType::CreateIndex, name);
+        // Dispatch on the first ASCII byte so hot `INSERT INTO` statements
+        // don't probe COPY / CREATE / ALTER / DROP prefixes first.
+        match stmt[0].to_ascii_uppercase() {
+            b'I' => {
+                // Fast path for the overwhelmingly common `INSERT INTO ` form.
+                let insert_after = if stmt.len() > 11
+                    && stmt[..11].eq_ignore_ascii_case(b"INSERT INTO")
+                    && !is_word_byte(stmt[11])
+                {
+                    Some(11)
+                } else {
+                    const INSERT_PREFIXES: &[&[&[u8]]] = &[
+                        &[b"INSERT", b"INTO"],
+                        &[b"INSERT", b"ONLY"],
+                        &[b"INSERT", b"IGNORE", b"INTO"],
+                        &[b"INSERT", b"OR", b"REPLACE", b"INTO"],
+                        &[b"INSERT", b"OR", b"IGNORE", b"INTO"],
+                        &[b"INSERT", b"OR", b"ABORT", b"INTO"],
+                        &[b"INSERT", b"OR", b"FAIL", b"INTO"],
+                        &[b"INSERT", b"OR", b"ROLLBACK", b"INTO"],
+                    ];
+                    INSERT_PREFIXES
+                        .iter()
+                        .find_map(|kws| match_keyword_prefix(stmt, kws))
+                        .or_else(|| {
+                            // MSSQL allows `INSERT [dbo].[table] VALUES (...)` without `INTO`.
+                            if dialect == SqlDialect::Mssql {
+                                match_keyword_prefix(stmt, &[b"INSERT"])
+                            } else {
+                                None
+                            }
+                        })
+                };
+                if let Some(after) = insert_after {
+                    if let Some(name) = extract_table_name_flexible(stmt, after, dialect) {
+                        return (StatementType::Insert, name);
+                    }
+                    if let Some(caps) = INSERT_FLEXIBLE_RE.captures(stmt) {
+                        if let Some(m) = caps.get(1) {
+                            return (
+                                StatementType::Insert,
+                                String::from_utf8_lossy(m.as_bytes()).into_owned(),
+                            );
                         }
                     }
                 }
             }
-            // Fall back to generic regex for MySQL/PostgreSQL/SQLite
-            if let Some(caps) = CREATE_INDEX_RE.captures(stmt) {
-                if let Some(m) = caps.get(1) {
-                    if let Some(name) = extract_table_name_flexible(m.as_bytes(), 0, dialect) {
-                        return (StatementType::CreateIndex, name);
+            b'R' => {
+                if let Some(after) = match_keyword_prefix(stmt, &[b"REPLACE", b"INTO"]) {
+                    if let Some(name) = extract_table_name_flexible(stmt, after, dialect) {
+                        return (StatementType::Insert, name);
                     }
                 }
             }
-        }
+            b'C' => {
+                // PostgreSQL COPY statement
+                if let Some(after) = match_keyword_prefix(stmt, &[b"COPY"]) {
+                    if let Some(name) = extract_table_name_flexible(stmt, after, dialect) {
+                        return (StatementType::Copy, name);
+                    }
+                }
 
-        if upper_prefix.starts_with(b"ALTER TABLE") {
-            if let Some(name) = extract_table_name_flexible(stmt, 11, dialect) {
-                return (StatementType::AlterTable, name);
-            }
-            if let Some(caps) = ALTER_TABLE_RE.captures(stmt) {
-                if let Some(m) = caps.get(1) {
-                    return (
-                        StatementType::AlterTable,
-                        String::from_utf8_lossy(m.as_bytes()).into_owned(),
-                    );
+                const CREATE_TABLE_PREFIXES: &[&[&[u8]]] = &[
+                    &[b"CREATE", b"TABLE"],
+                    &[b"CREATE", b"TEMP", b"TABLE"],
+                    &[b"CREATE", b"TEMPORARY", b"TABLE"],
+                    &[b"CREATE", b"UNLOGGED", b"TABLE"],
+                    &[b"CREATE", b"GLOBAL", b"TEMPORARY", b"TABLE"],
+                    &[b"CREATE", b"LOCAL", b"TEMPORARY", b"TABLE"],
+                ];
+                let create_table_after = CREATE_TABLE_PREFIXES
+                    .iter()
+                    .find_map(|kws| match_keyword_prefix(stmt, kws));
+                if let Some(after) = create_table_after {
+                    if let Some(name) = extract_table_name_flexible(stmt, after, dialect) {
+                        return (StatementType::CreateTable, name);
+                    }
+                    if let Some(caps) = CREATE_TABLE_FLEXIBLE_RE.captures(stmt) {
+                        if let Some(m) = caps.get(1) {
+                            return (
+                                StatementType::CreateTable,
+                                String::from_utf8_lossy(m.as_bytes()).into_owned(),
+                            );
+                        }
+                    }
+                }
+
+                if match_keyword_prefix(stmt, &[b"CREATE", b"INDEX"]).is_some()
+                    || match_keyword_prefix(stmt, &[b"CREATE", b"UNIQUE"]).is_some()
+                    || match_keyword_prefix(stmt, &[b"CREATE", b"CLUSTERED"]).is_some()
+                    || match_keyword_prefix(stmt, &[b"CREATE", b"NONCLUSTERED"]).is_some()
+                {
+                    if dialect == SqlDialect::Mssql {
+                        if let Some(caps) = CREATE_INDEX_MSSQL_RE.captures(stmt) {
+                            if let Some(m) = caps.get(1) {
+                                if let Some(name) =
+                                    extract_table_name_flexible(m.as_bytes(), 0, dialect)
+                                {
+                                    return (StatementType::CreateIndex, name);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(caps) = CREATE_INDEX_RE.captures(stmt) {
+                        if let Some(m) = caps.get(1) {
+                            if let Some(name) =
+                                extract_table_name_flexible(m.as_bytes(), 0, dialect)
+                            {
+                                return (StatementType::CreateIndex, name);
+                            }
+                        }
+                    }
                 }
             }
-        }
-
-        if upper_prefix.starts_with(b"DROP TABLE") {
-            if let Some(name) = extract_table_name_flexible(stmt, 10, dialect) {
-                return (StatementType::DropTable, name);
-            }
-            if let Some(caps) = DROP_TABLE_RE.captures(stmt) {
-                if let Some(m) = caps.get(1) {
-                    return (
-                        StatementType::DropTable,
-                        String::from_utf8_lossy(m.as_bytes()).into_owned(),
-                    );
+            b'A' => {
+                if let Some(after) = match_keyword_prefix(stmt, &[b"ALTER", b"TABLE"]) {
+                    if let Some(name) = extract_table_name_flexible(stmt, after, dialect) {
+                        return (StatementType::AlterTable, name);
+                    }
+                    if let Some(caps) = ALTER_TABLE_RE.captures(stmt) {
+                        if let Some(m) = caps.get(1) {
+                            return (
+                                StatementType::AlterTable,
+                                String::from_utf8_lossy(m.as_bytes()).into_owned(),
+                            );
+                        }
+                    }
                 }
             }
-        }
-
-        // MSSQL BULK INSERT - treat as Insert statement type
-        if upper_prefix.starts_with(b"BULK INSERT") {
-            if let Some(name) = extract_table_name_flexible(stmt, 11, dialect) {
-                return (StatementType::Insert, name);
+            b'D' => {
+                if let Some(after) = match_keyword_prefix(stmt, &[b"DROP", b"TABLE"]) {
+                    if let Some(name) = extract_table_name_flexible(stmt, after, dialect) {
+                        return (StatementType::DropTable, name);
+                    }
+                    if let Some(caps) = DROP_TABLE_RE.captures(stmt) {
+                        if let Some(m) = caps.get(1) {
+                            return (
+                                StatementType::DropTable,
+                                String::from_utf8_lossy(m.as_bytes()).into_owned(),
+                            );
+                        }
+                    }
+                }
             }
+            b'B' => {
+                // MSSQL BULK INSERT - treat as Insert statement type
+                if let Some(after) = match_keyword_prefix(stmt, &[b"BULK", b"INSERT"]) {
+                    if let Some(name) = extract_table_name_flexible(stmt, after, dialect) {
+                        return (StatementType::Insert, name);
+                    }
+                }
+            }
+            _ => {}
         }
 
         (StatementType::Unknown, String::new())
@@ -2062,13 +2210,9 @@ pub(crate) fn extract_table_name_flexible(
             let b = stmt[i];
             if quote_char.is_some() {
                 if b == close_char {
-                    // For MSSQL, check for escaped ]]
-                    if dialect == SqlDialect::Mssql
-                        && close_char == b']'
-                        && i + 1 < stmt.len()
-                        && stmt[i + 1] == b']'
-                    {
-                        // Escaped bracket, skip both
+                    // Doubled closing delimiter (`]]`, `""`, `` `` ``) is an
+                    // escaped literal character inside the identifier.
+                    if i + 1 < stmt.len() && stmt[i + 1] == close_char {
                         i += 2;
                         continue;
                     }
@@ -2156,28 +2300,44 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// True if `s` begins with an `INSERT INTO`/`INSERT ONLY` value statement (the
-/// forms that carry a `VALUES` list). `BULK INSERT` and other keywords are
-/// intentionally excluded so [`Parser::visit_events`] only enters tuple-
-/// streaming mode for statements it can actually stream.
-#[inline]
-fn starts_with_insert(s: &[u8]) -> bool {
-    s.len() >= 11
-        && (s[..11].eq_ignore_ascii_case(b"INSERT INTO")
-            || s[..11].eq_ignore_ascii_case(b"INSERT ONLY"))
+/// Match a sequence of ASCII SQL keywords at the start of `stmt` separated by
+/// arbitrary ASCII whitespace, returning the byte offset immediately after the
+/// last keyword (requiring a non-word boundary after it).
+fn match_keyword_prefix(stmt: &[u8], keywords: &[&[u8]]) -> Option<usize> {
+    let mut pos = 0;
+    for (idx, kw) in keywords.iter().enumerate() {
+        if idx > 0 {
+            let ws_start = pos;
+            while pos < stmt.len() && is_whitespace(stmt[pos]) {
+                pos += 1;
+            }
+            if pos == ws_start {
+                return None;
+            }
+        }
+        if pos + kw.len() > stmt.len() || !stmt[pos..pos + kw.len()].eq_ignore_ascii_case(kw) {
+            return None;
+        }
+        pos += kw.len();
+    }
+    if pos < stmt.len() && is_word_byte(stmt[pos]) {
+        return None;
+    }
+    Some(pos)
 }
 
-/// A dollar-quote tag is either empty (`$$`) or an identifier
-/// (`[A-Za-z_][A-Za-z0-9_]*`), matching PostgreSQL's rules.
+/// True if `s` begins with an `INSERT`/`REPLACE` value statement (the forms
+/// that carry a `VALUES` list). `BULK INSERT` and other keywords are excluded
+/// so [`Parser::visit_events`] only enters tuple-streaming mode for statements
+/// it can stream.
 #[inline]
-fn is_valid_dollar_tag(tag: &[u8]) -> bool {
-    match tag.first() {
-        None => true,
-        Some(&first) if first.is_ascii_alphabetic() || first == b'_' => tag[1..]
-            .iter()
-            .all(|&c| c.is_ascii_alphanumeric() || c == b'_'),
-        _ => false,
-    }
+fn starts_with_insert(s: &[u8]) -> bool {
+    match_keyword_prefix(s, &[b"INSERT", b"INTO"]).is_some()
+        || match_keyword_prefix(s, &[b"INSERT", b"ONLY"]).is_some()
+        || match_keyword_prefix(s, &[b"INSERT", b"IGNORE", b"INTO"]).is_some()
+        || match_keyword_prefix(s, &[b"INSERT", b"OR", b"REPLACE", b"INTO"]).is_some()
+        || match_keyword_prefix(s, &[b"INSERT", b"OR", b"IGNORE", b"INTO"]).is_some()
+        || match_keyword_prefix(s, &[b"REPLACE", b"INTO"]).is_some()
 }
 
 pub fn determine_buffer_size(file_size: u64) -> usize {

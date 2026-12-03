@@ -123,16 +123,123 @@ fn is_unbounded_varchar(source_type: &str) -> bool {
 ///
 /// ponytail: fixed 255 truncates longer values (`map_column_type` records a
 /// LossyConversion for it); a configurable width is the upgrade path.
-fn size_unbounded_varchar(stmt: &str) -> String {
-    RE_VARCHAR_DECL
-        .replace_all(stmt, |caps: &Captures| {
-            if caps.name("cast").is_some() || caps.name("len").is_some() {
-                caps[0].to_string()
-            } else {
-                "VARCHAR(255)".to_string()
+/// Apply `f` only to segments outside single-quoted string literals,
+/// double-quoted identifiers, and backtick-quoted identifiers.
+/// Keeps `ENUM(...)` and `SET(...)` type declarations intact inside the
+/// unquoted segment so `RE_ENUM`/`RE_SET` can match their quoted labels.
+fn map_outside_quotes(
+    stmt: &str,
+    honor_backslash: bool,
+    mut f: impl FnMut(&str) -> String,
+) -> String {
+    let bytes = stmt.as_bytes();
+    let mut out = String::with_capacity(stmt.len());
+    let mut i = 0;
+    let mut seg_start = 0;
+    while i < bytes.len() {
+        if let Some(after_kw) = match_enum_or_set_open(bytes, i) {
+            let mut j = after_kw;
+            let mut depth = 1usize;
+            let mut in_sq = false;
+            while j < bytes.len() && depth > 0 {
+                if in_sq {
+                    if honor_backslash && bytes[j] == b'\\' && j + 1 < bytes.len() {
+                        j += 2;
+                        continue;
+                    }
+                    if bytes[j] == b'\'' {
+                        if bytes.get(j + 1) == Some(&b'\'') {
+                            j += 2;
+                            continue;
+                        }
+                        in_sq = false;
+                    }
+                } else {
+                    match bytes[j] {
+                        b'\'' => in_sq = true,
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                j += 1;
             }
-        })
-        .to_string()
+            i = j;
+            continue;
+        }
+
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' || b == b'`' {
+            if i > seg_start {
+                out.push_str(&f(&stmt[seg_start..i]));
+            }
+            let quote = b;
+            let lit_start = i;
+            i += 1;
+            while i < bytes.len() {
+                if quote == b'\'' && honor_backslash && bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    if bytes.get(i + 1) == Some(&quote) {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&stmt[lit_start..i]);
+            seg_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if seg_start < bytes.len() {
+        out.push_str(&f(&stmt[seg_start..]));
+    }
+    out
+}
+
+/// If `bytes[i..]` starts with `ENUM(` or `SET(` (case-insensitive, with
+/// optional whitespace before `(` and a non-word boundary before the keyword),
+/// returns the index immediately after `(`.
+fn match_enum_or_set_open(bytes: &[u8], i: usize) -> Option<usize> {
+    if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+        return None;
+    }
+    let kw_len = if i + 4 <= bytes.len() && bytes[i..i + 4].eq_ignore_ascii_case(b"ENUM") {
+        4
+    } else if i + 3 <= bytes.len() && bytes[i..i + 3].eq_ignore_ascii_case(b"SET") {
+        3
+    } else {
+        return None;
+    };
+    let mut j = i + kw_len;
+    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if bytes.get(j) == Some(&b'(') {
+        Some(j + 1)
+    } else {
+        None
+    }
+}
+
+fn size_unbounded_varchar(stmt: &str, honor_backslash: bool) -> String {
+    map_outside_quotes(stmt, honor_backslash, |seg| {
+        RE_VARCHAR_DECL
+            .replace_all(seg, |caps: &Captures| {
+                if caps.name("cast").is_some() || caps.name("len").is_some() {
+                    caps[0].to_string()
+                } else {
+                    "VARCHAR(255)".to_string()
+                }
+            })
+            .into_owned()
+    })
 }
 
 /// Type mapper for converting between dialects
@@ -153,44 +260,48 @@ impl TypeMapper {
         // than per dialect pair because every source that permits an unbounded
         // declaration — PostgreSQL and SQLite — reaches both of them.
         match to {
-            SqlDialect::MySql | SqlDialect::Mssql => size_unbounded_varchar(&converted),
+            SqlDialect::MySql | SqlDialect::Mssql => {
+                size_unbounded_varchar(&converted, from == SqlDialect::MySql)
+            }
             _ => converted,
         }
     }
 
     fn convert_dialect_pair(stmt: &str, from: SqlDialect, to: SqlDialect) -> String {
+        let honor_bs = from == SqlDialect::MySql;
         match (from, to) {
-            (SqlDialect::MySql, SqlDialect::Postgres) => apply(MYSQL_TO_POSTGRES, stmt),
-            (SqlDialect::MySql, SqlDialect::Sqlite) => apply(MYSQL_TO_SQLITE, stmt),
-            (SqlDialect::MySql, SqlDialect::Mssql) => apply(MYSQL_TO_MSSQL, stmt),
-            (SqlDialect::Postgres, SqlDialect::MySql) => apply(POSTGRES_TO_MYSQL, stmt),
-            (SqlDialect::Postgres, SqlDialect::Sqlite) => apply(POSTGRES_TO_SQLITE, stmt),
-            (SqlDialect::Postgres, SqlDialect::Mssql) => apply(POSTGRES_TO_MSSQL, stmt),
-            (SqlDialect::Sqlite, SqlDialect::MySql) => apply(SQLITE_TO_MYSQL, stmt),
-            (SqlDialect::Sqlite, SqlDialect::Postgres) => apply(SQLITE_TO_POSTGRES, stmt),
-            (SqlDialect::Sqlite, SqlDialect::Mssql) => apply(SQLITE_TO_MSSQL, stmt),
-            (SqlDialect::Mssql, SqlDialect::MySql) => apply(MSSQL_TO_MYSQL, stmt),
-            (SqlDialect::Mssql, SqlDialect::Postgres) => apply(MSSQL_TO_POSTGRES, stmt),
-            (SqlDialect::Mssql, SqlDialect::Sqlite) => apply(MSSQL_TO_SQLITE, stmt),
+            (SqlDialect::MySql, SqlDialect::Postgres) => apply(MYSQL_TO_POSTGRES, stmt, honor_bs),
+            (SqlDialect::MySql, SqlDialect::Sqlite) => apply(MYSQL_TO_SQLITE, stmt, honor_bs),
+            (SqlDialect::MySql, SqlDialect::Mssql) => apply(MYSQL_TO_MSSQL, stmt, honor_bs),
+            (SqlDialect::Postgres, SqlDialect::MySql) => apply(POSTGRES_TO_MYSQL, stmt, honor_bs),
+            (SqlDialect::Postgres, SqlDialect::Sqlite) => apply(POSTGRES_TO_SQLITE, stmt, honor_bs),
+            (SqlDialect::Postgres, SqlDialect::Mssql) => apply(POSTGRES_TO_MSSQL, stmt, honor_bs),
+            (SqlDialect::Sqlite, SqlDialect::MySql) => apply(SQLITE_TO_MYSQL, stmt, honor_bs),
+            (SqlDialect::Sqlite, SqlDialect::Postgres) => apply(SQLITE_TO_POSTGRES, stmt, honor_bs),
+            (SqlDialect::Sqlite, SqlDialect::Mssql) => apply(SQLITE_TO_MSSQL, stmt, honor_bs),
+            (SqlDialect::Mssql, SqlDialect::MySql) => apply(MSSQL_TO_MYSQL, stmt, honor_bs),
+            (SqlDialect::Mssql, SqlDialect::Postgres) => apply(MSSQL_TO_POSTGRES, stmt, honor_bs),
+            (SqlDialect::Mssql, SqlDialect::Sqlite) => apply(MSSQL_TO_SQLITE, stmt, honor_bs),
             _ => stmt.to_string(),
         }
     }
 }
 
 /// One ordered rewrite table: each regex is applied to the output of the
-/// previous one, so order within a table is load-bearing.
+/// previous one, so order within a table is significant.
 type Rules = &'static [(&'static Lazy<Regex>, &'static str)];
 
-/// Apply `rules` in order. Borrows `stmt` until a rule actually matches, so a
-/// statement that no rule touches costs one allocation, not one per rule.
-fn apply(rules: Rules, stmt: &str) -> String {
-    let mut result = Cow::Borrowed(stmt);
-    for (re, rep) in rules {
-        if let Cow::Owned(s) = re.replace_all(&result, *rep) {
-            result = Cow::Owned(s);
+/// Apply `rules` in order outside quoted identifiers and string literals.
+fn apply(rules: Rules, stmt: &str, honor_backslash: bool) -> String {
+    map_outside_quotes(stmt, honor_backslash, |seg| {
+        let mut result = Cow::Borrowed(seg);
+        for (re, rep) in rules {
+            if let Cow::Owned(s) = re.replace_all(&result, *rep) {
+                result = Cow::Owned(s);
+            }
         }
-    }
-    result.into_owned()
+        result.into_owned()
+    })
 }
 
 /// MySQL → PostgreSQL. Integer display widths are stripped; UNSIGNED/ZEROFILL dropped.

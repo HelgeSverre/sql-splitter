@@ -450,16 +450,16 @@ pub fn write_insert_chunk<W: Write>(
             writer.write_all(b",\n")?;
         }
 
-        let values = match format {
+        match format {
             // A RowFormat::Insert row was captured verbatim from an input
             // INSERT in this same dialect (sample/shard never cross-convert
-            // dialects), so it is re-emitted as-is. Rewriting escapes here — e.g.
-            // \' -> '' — corrupts native literals such as a value ending in a
-            // backslash.
-            RowFormat::Insert => row_bytes.clone(),
-            RowFormat::Copy => convert_copy_to_insert_values(row_bytes, dialect),
-        };
-        writer.write_all(&values)?;
+            // dialects), so it is re-emitted as-is without cloning.
+            RowFormat::Insert => writer.write_all(row_bytes)?,
+            RowFormat::Copy => {
+                let values = convert_copy_to_insert_values(row_bytes, dialect);
+                writer.write_all(&values)?;
+            }
+        }
     }
 
     writer.write_all(b";\n")?;
@@ -501,34 +501,65 @@ pub fn convert_copy_to_insert_values(row: &[u8], dialect: SqlDialect) -> Vec<u8>
     result
 }
 
-/// Check if a byte slice represents a numeric value.
+/// Check if a byte slice represents a canonical SQL numeric literal.
+///
+/// Rejects leading `+`, leading zeros on multi-digit integers (`00123`, zip
+/// codes), bare `.` / `-`, and malformed exponents (`1e`, `e1`, `1e2e3`).
 pub fn is_numeric(s: &[u8]) -> bool {
     if s.is_empty() {
         return false;
     }
 
-    let mut has_digit = false;
-    let mut has_dot = false;
-    let mut start = 0;
-
-    // Handle leading sign
-    if s[0] == b'-' || s[0] == b'+' {
-        start = 1;
-    }
-
-    for &b in &s[start..] {
-        match b {
-            b'0'..=b'9' => has_digit = true,
-            b'.' if !has_dot => has_dot = true,
-            b'e' | b'E' => {
-                // Scientific notation - just check rest is digits
-                continue;
-            }
-            _ => return false,
+    let mut i = 0;
+    if s[i] == b'-' {
+        i += 1;
+        if i >= s.len() {
+            return false;
         }
     }
 
-    has_digit
+    // Integer part
+    let int_start = i;
+    while i < s.len() && s[i].is_ascii_digit() {
+        i += 1;
+    }
+    let int_digits = i - int_start;
+    if int_digits == 0 {
+        return false;
+    }
+    // Reject leading zeros on multi-digit integers (e.g. "00123")
+    if int_digits > 1 && s[int_start] == b'0' {
+        return false;
+    }
+
+    // Optional fractional part
+    if i < s.len() && s[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < s.len() && s[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == frac_start {
+            return false;
+        }
+    }
+
+    // Optional exponent part
+    if i < s.len() && (s[i] == b'e' || s[i] == b'E') {
+        i += 1;
+        if i < s.len() && (s[i] == b'+' || s[i] == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < s.len() && s[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return false;
+        }
+    }
+
+    i == s.len()
 }
 
 // =============================================================================
@@ -606,17 +637,21 @@ pub const LOOKUP_TABLE_PATTERNS: &[&str] = &[
     "settings",
 ];
 
-/// True if `table_name` matches a well-known system table pattern.
+/// True if `table_name` matches a well-known system table pattern
+/// (ignoring any leading schema qualifier such as `public.` or `dbo.`).
 pub fn is_system_table(table_name: &str) -> bool {
-    let lower = table_name.to_lowercase();
+    let bare = table_name.rsplit('.').next().unwrap_or(table_name);
+    let lower = bare.to_lowercase();
     SYSTEM_TABLE_PATTERNS
         .iter()
         .any(|p| lower.starts_with(p) || lower == *p)
 }
 
-/// True if `table_name` is a well-known lookup/global table.
+/// True if `table_name` is a well-known lookup/global table
+/// (ignoring any leading schema qualifier such as `public.` or `dbo.`).
 pub fn is_lookup_table(table_name: &str) -> bool {
-    let lower = table_name.to_lowercase();
+    let bare = table_name.rsplit('.').next().unwrap_or(table_name);
+    let lower = bare.to_lowercase();
     LOOKUP_TABLE_PATTERNS.iter().any(|p| lower == *p)
 }
 

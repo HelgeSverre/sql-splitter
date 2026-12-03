@@ -34,7 +34,9 @@ fn test_hash_different_types_differ() {
     let h2 = hash_pk_values(&bigint_val);
     let h3 = hash_pk_values(&text_val);
 
-    assert_ne!(h1, h2);
+    // Int and BigInt of the same value must hash identically so unquoted INT
+    // and quoted BIGINT keys match across validate/diff/sample/shard.
+    assert_eq!(h1, h2);
     assert_ne!(h1, h3);
     assert_ne!(h2, h3);
 }

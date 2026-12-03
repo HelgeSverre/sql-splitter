@@ -114,14 +114,13 @@ fn schema_lexer_has_no_identifier_quoting() {
     assert_eq!(split_table_body(r#""a""b" int"#), vec![r#""a""b" int"#]);
     assert_eq!(split_table_body("[a]]b] int"), vec!["[a]]b] int"]);
 
-    // ...but whitespace inside a quoted identifier splits it: `\`a b\` int`
-    // becomes column `a` with type `b \` int`.
+    // Quoted identifiers containing spaces are preserved as a single column name.
     let stmt = "CREATE TABLE t (`a b` int, m mood);";
-    assert_eq!(column_names(stmt), ["a", "m"]);
-    assert_eq!(table(stmt).unwrap().columns[0].source_type, "b ` int");
+    assert_eq!(column_names(stmt), ["a b", "m"]);
+    assert_eq!(table(stmt).unwrap().columns[0].source_type, "int");
     let stmt = r#"CREATE TABLE t ("a b" int, m mood);"#;
-    assert_eq!(column_names(stmt), ["a", "m"]);
-    assert_eq!(table(stmt).unwrap().columns[0].source_type, "b \" int");
+    assert_eq!(column_names(stmt), ["a b", "m"]);
+    assert_eq!(table(stmt).unwrap().columns[0].source_type, "int");
 }
 
 #[test]

@@ -58,8 +58,19 @@ pub fn run(args: OrderArgs) -> Result<ExitCode> {
 
     eprintln!("Analyzing schema for topological order...");
 
-    // First pass: build schema graph
-    let (graph, table_statements, other_statements) = collect_statements(&file, sql_dialect)?;
+    // For --check and --dry-run, stream only DDL via `Schema::from_sql_file`
+    // so multi-GB dumps are never buffered in memory.
+    let (graph, table_statements, header_statements, footer_statements) = if check || dry_run {
+        let schema = crate::schema::Schema::from_sql_file(&file, sql_dialect, None)?;
+        (
+            SchemaGraph::from_schema(schema),
+            CollectedStatements::default(),
+            Vec::new(),
+            Vec::new(),
+        )
+    } else {
+        collect_statements(&file, sql_dialect)?
+    };
 
     if graph.is_empty() {
         eprintln!("No tables found in the file.");
@@ -135,7 +146,8 @@ pub fn run(args: OrderArgs) -> Result<ExitCode> {
         sql_dialect,
         &ordered_tables,
         &table_statements,
-        &other_statements,
+        &header_statements,
+        &footer_statements,
     )?;
 
     if let Some(ref out_path) = output {
@@ -150,7 +162,8 @@ pub fn run(args: OrderArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Collected statements from the SQL file
+/// Collected statements from the SQL file (keyed by lowercased table name)
+#[derive(Default)]
 struct CollectedStatements {
     /// CREATE TABLE statements per table
     create_statements: AHashMap<String, String>,
@@ -164,32 +177,33 @@ struct CollectedStatements {
 fn collect_statements(
     path: &std::path::Path,
     dialect: crate::parser::SqlDialect,
-) -> Result<(SchemaGraph, CollectedStatements, Vec<String>)> {
+) -> Result<(SchemaGraph, CollectedStatements, Vec<String>, Vec<String>)> {
     let reader: Box<dyn Read> = crate::splitter::open_input(path)?;
 
     let mut parser = Parser::with_dialect(reader, 64 * 1024, dialect);
     let mut builder = SchemaBuilder::new();
 
-    let mut collected = CollectedStatements {
-        create_statements: AHashMap::new(),
-        insert_statements: AHashMap::new(),
-        other_table_statements: AHashMap::new(),
-    };
-    let mut other_statements: Vec<String> = Vec::new();
+    let mut collected = CollectedStatements::default();
+    let mut header_statements: Vec<String> = Vec::new();
+    let mut footer_statements: Vec<String> = Vec::new();
+    let mut seen_table_statement = false;
     // `read_statement` emits PostgreSQL COPY headers and their data blocks as
     // separate statements. Keep the block with its header so reordering never
     // puts COPY rows before the command that consumes them.
     let mut pending_copy_table: Option<String> = None;
 
-    while let Some(stmt) = parser.read_statement()? {
+    loop {
+        let reading_copy_data = parser.in_copy_data();
+        let Some(stmt) = parser.read_statement()? else {
+            break;
+        };
         let stmt_str = String::from_utf8_lossy(&stmt).to_string();
-        let (stmt_type, table_name) = Parser::<&[u8]>::parse_statement_with_dialect(&stmt, dialect);
 
-        if crate::copy_data::is_copy_data_block(&stmt) {
-            if let Some(table_name) = pending_copy_table.take() {
+        if reading_copy_data || crate::copy_data::is_copy_data_block(&stmt) {
+            if let Some(table_key) = pending_copy_table.take() {
                 if let Some(copy_statement) = collected
                     .insert_statements
-                    .get_mut(&table_name)
+                    .get_mut(&table_key)
                     .and_then(|statements| statements.last_mut())
                 {
                     copy_statement.push_str(&stmt_str);
@@ -199,56 +213,71 @@ fn collect_statements(
         }
         pending_copy_table = None;
 
+        let (stmt_type, table_name) = Parser::<&[u8]>::parse_statement_with_dialect(&stmt, dialect);
+        let table_key = table_name.to_lowercase();
+
         // Feed DDL into the schema builder (no-op for other statement types)
         builder.ingest(stmt_type, &stmt_str);
 
         match stmt_type {
             StatementType::CreateTable => {
-                if !table_name.is_empty() {
-                    collected.create_statements.insert(table_name, stmt_str);
+                if !table_key.is_empty() {
+                    seen_table_statement = true;
+                    collected.create_statements.insert(table_key, stmt_str);
                 }
             }
             StatementType::AlterTable => {
-                if !table_name.is_empty() {
+                if !table_key.is_empty() {
+                    seen_table_statement = true;
                     collected
                         .other_table_statements
-                        .entry(table_name)
+                        .entry(table_key)
                         .or_default()
                         .push(stmt_str);
                 }
             }
             StatementType::CreateIndex => {
                 // Try to extract table name from CREATE INDEX
-                if !table_name.is_empty() {
+                if !table_key.is_empty() {
+                    seen_table_statement = true;
                     collected
                         .other_table_statements
-                        .entry(table_name)
+                        .entry(table_key)
                         .or_default()
                         .push(stmt_str);
+                } else if seen_table_statement {
+                    footer_statements.push(stmt_str);
                 } else {
-                    other_statements.push(stmt_str);
+                    header_statements.push(stmt_str);
                 }
             }
             StatementType::Insert | StatementType::Copy => {
-                if !table_name.is_empty() {
-                    let copy_table = (stmt_type == StatementType::Copy).then(|| table_name.clone());
+                if !table_key.is_empty() {
+                    seen_table_statement = true;
+                    let copy_table = (stmt_type == StatementType::Copy).then(|| table_key.clone());
                     collected
                         .insert_statements
-                        .entry(table_name)
+                        .entry(table_key)
                         .or_default()
                         .push(stmt_str);
                     pending_copy_table = copy_table;
                 }
             }
             _ => {
-                // Header comments, SET statements, etc.
-                other_statements.push(stmt_str);
+                // Statements before the first table go in the header; statements
+                // after tables (views, triggers, setval, COMMIT, FK re-enable)
+                // stay in the footer so they are never hoisted before DDL/data.
+                if seen_table_statement {
+                    footer_statements.push(stmt_str);
+                } else {
+                    header_statements.push(stmt_str);
+                }
             }
         }
     }
 
     let graph = SchemaGraph::from_schema(builder.build());
-    Ok((graph, collected, other_statements))
+    Ok((graph, collected, header_statements, footer_statements))
 }
 
 /// Write statements in topological order
@@ -257,27 +286,30 @@ fn write_ordered_output(
     dialect: crate::parser::SqlDialect,
     ordered_tables: &[String],
     table_statements: &CollectedStatements,
-    other_statements: &[String],
+    header_statements: &[String],
+    footer_statements: &[String],
 ) -> Result<()> {
-    // Write header/other statements first
-    for stmt in other_statements {
+    // Write header statements first
+    for stmt in header_statements {
         write_statement(&mut writer, stmt, dialect)?;
     }
 
-    if !other_statements.is_empty() {
+    if !header_statements.is_empty() {
         writeln!(writer)?;
     }
 
     // Write table statements in topological order
     for table in ordered_tables {
+        let key = table.to_lowercase();
+
         // CREATE TABLE
-        if let Some(create) = table_statements.create_statements.get(table) {
+        if let Some(create) = table_statements.create_statements.get(&key) {
             write_statement(&mut writer, create, dialect)?;
             writeln!(writer)?;
         }
 
         // ALTER TABLE, CREATE INDEX, etc.
-        if let Some(others) = table_statements.other_table_statements.get(table) {
+        if let Some(others) = table_statements.other_table_statements.get(&key) {
             for stmt in others {
                 write_statement(&mut writer, stmt, dialect)?;
             }
@@ -287,7 +319,7 @@ fn write_ordered_output(
         }
 
         // INSERT statements
-        if let Some(inserts) = table_statements.insert_statements.get(table) {
+        if let Some(inserts) = table_statements.insert_statements.get(&key) {
             for stmt in inserts {
                 write_statement(&mut writer, stmt, dialect)?;
             }
@@ -295,6 +327,11 @@ fn write_ordered_output(
                 writeln!(writer)?;
             }
         }
+    }
+
+    // Write footer statements (views, triggers, setval, COMMIT, FK re-enable)
+    for stmt in footer_statements {
+        write_statement(&mut writer, stmt, dialect)?;
     }
 
     writer.flush()?;
@@ -323,7 +360,7 @@ mod tests {
     fn mssql_output_restores_go_batch_separators() -> Result<()> {
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/generate/production_shape_mssql.sql");
-        let (graph, statements, other_statements) =
+        let (graph, statements, header_statements, footer_statements) =
             collect_statements(&fixture, crate::parser::SqlDialect::Mssql)?;
         let table_order = graph
             .topo_sort()
@@ -338,7 +375,8 @@ mod tests {
             crate::parser::SqlDialect::Mssql,
             &table_order,
             &statements,
-            &other_statements,
+            &header_statements,
+            &footer_statements,
         )?;
 
         let mut parser = Parser::with_dialect(

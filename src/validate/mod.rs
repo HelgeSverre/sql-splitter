@@ -251,9 +251,10 @@ pub struct Validator {
     issues: Vec<ValidationIssue>,
     dialect: SqlDialect,
 
-    // DDL/DML tracking
+    // DDL/DML tracking (deduplicated per lowercased table name to stay O(tables)
+    // instead of O(statements) on single-row INSERT dumps)
     tables_from_ddl: AHashSet<String>,
-    tables_from_dml: Vec<(String, u64)>, // (table_name, statement_index)
+    tables_from_dml: AHashMap<String, (String, u64)>, // lower_name -> (display_name, first_stmt_idx)
 
     // Schema for MySQL PK/FK checks
     schema_builder: SchemaBuilder,
@@ -292,7 +293,7 @@ impl Validator {
             options,
             issues: Vec::new(),
             tables_from_ddl: AHashSet::new(),
-            tables_from_dml: Vec::new(),
+            tables_from_dml: AHashMap::new(),
             schema_builder: SchemaBuilder::new(),
             schema: None,
             table_states: AHashMap::new(),
@@ -414,17 +415,16 @@ impl Validator {
         }
 
         // Check for DML referencing missing tables - collect issues first, then add them
+        let ddl_lower: AHashSet<String> = self
+            .tables_from_ddl
+            .iter()
+            .map(|t| t.to_lowercase())
+            .collect();
         let missing_table_issues: Vec<_> = self
             .tables_from_dml
             .iter()
-            .filter(|(table, _)| {
-                let table_lower = table.to_lowercase();
-                !self
-                    .tables_from_ddl
-                    .iter()
-                    .any(|t| t.to_lowercase() == table_lower)
-            })
-            .map(|(table, stmt_idx)| {
+            .filter(|(table_lower, _)| !ddl_lower.contains(table_lower.as_str()))
+            .map(|(_, (table, stmt_idx))| {
                 ValidationIssue::error(
                     "DDL_MISSING_TABLE",
                     format!(
@@ -487,8 +487,10 @@ impl Validator {
             }
             StatementType::Insert | StatementType::Copy => {
                 if !table_name.is_empty() {
+                    let key = table_name.to_lowercase();
                     self.tables_from_dml
-                        .push((table_name, self.statement_count));
+                        .entry(key)
+                        .or_insert((table_name, self.statement_count));
                 }
             }
             StatementType::Unknown => {
@@ -835,11 +837,17 @@ impl Validator {
     /// Validate all collected FK references after all PKs are loaded
     fn validate_pending_fk_checks(&mut self) {
         for check in std::mem::take(&mut self.pending_fk_checks) {
-            let parent_has_pk = self
-                .table_states
-                .get(&check.parent_table_id)
-                .and_then(|s| s.pk_values.as_ref())
-                .is_some_and(|set| set.contains(&check.fk_hash));
+            let Some(parent_state) = self.table_states.get(&check.parent_table_id) else {
+                continue;
+            };
+            // If the parent table exceeded `max_rows_per_table`, its PK set was
+            // intentionally dropped (`pk_values == None`) and a `PK_CHECK_SKIPPED`
+            // warning was already recorded. Skip FK verification rather than
+            // reporting false `FK_MISSING_PARENT` errors.
+            let Some(ref parent_pks) = parent_state.pk_values else {
+                continue;
+            };
+            let parent_has_pk = parent_pks.contains(&check.fk_hash);
 
             if !parent_has_pk {
                 let state = match self.table_states.get_mut(&check.child_table_id) {

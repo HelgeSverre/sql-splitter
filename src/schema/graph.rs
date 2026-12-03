@@ -145,13 +145,97 @@ impl SchemaGraph {
             }
         }
 
-        // Tables with remaining in-degree > 0 are part of cycles
-        let cyclic_tables: Vec<TableId> = in_degree
+        // Tables with remaining in-degree > 0 are either part of a cycle or
+        // acyclic descendants of a cycle. Separate true cycle members (nodes
+        // that can reach themselves via directed edges inside the remaining
+        // subgraph) from acyclic descendants, then topologically sort the
+        // descendants so parents precede children.
+        let remaining: Vec<usize> = in_degree
             .iter()
             .enumerate()
             .filter(|(_, &deg)| deg > 0)
-            .map(|(i, _)| TableId(i as u32))
+            .map(|(i, _)| i)
             .collect();
+
+        if remaining.is_empty() {
+            return TopoSortResult {
+                order,
+                cyclic_tables: Vec::new(),
+            };
+        }
+
+        let mut is_remaining = vec![false; n];
+        for &idx in &remaining {
+            is_remaining[idx] = true;
+        }
+
+        let mut is_cyclic = vec![false; n];
+        for &start in &remaining {
+            let mut visited = vec![false; n];
+            let mut stack: Vec<usize> = Vec::new();
+            for &child in &self.children[start] {
+                let c = child.0 as usize;
+                if is_remaining[c] {
+                    stack.push(c);
+                }
+            }
+            while let Some(curr) = stack.pop() {
+                if curr == start {
+                    is_cyclic[start] = true;
+                    break;
+                }
+                if visited[curr] {
+                    continue;
+                }
+                visited[curr] = true;
+                for &child in &self.children[curr] {
+                    let c = child.0 as usize;
+                    if is_remaining[c] && !visited[c] {
+                        stack.push(c);
+                    }
+                }
+            }
+        }
+
+        let cyclic_tables: Vec<TableId> = remaining
+            .iter()
+            .copied()
+            .filter(|&idx| is_cyclic[idx])
+            .map(|idx| TableId(idx as u32))
+            .collect();
+
+        // Topologically sort acyclic descendants of cycles (treating edges from
+        // already-emitted or cyclic nodes as satisfied).
+        let mut desc_in_degree = vec![0usize; n];
+        let mut desc_queue = VecDeque::new();
+        for &idx in &remaining {
+            if is_cyclic[idx] {
+                continue;
+            }
+            let deg = self.parents[idx]
+                .iter()
+                .filter(|p| {
+                    let pi = p.0 as usize;
+                    is_remaining[pi] && !is_cyclic[pi]
+                })
+                .count();
+            desc_in_degree[idx] = deg;
+            if deg == 0 {
+                desc_queue.push_back(TableId(idx as u32));
+            }
+        }
+        while let Some(table_id) = desc_queue.pop_front() {
+            order.push(table_id);
+            for &child_id in &self.children[table_id.0 as usize] {
+                let ci = child_id.0 as usize;
+                if is_remaining[ci] && !is_cyclic[ci] && desc_in_degree[ci] > 0 {
+                    desc_in_degree[ci] -= 1;
+                    if desc_in_degree[ci] == 0 {
+                        desc_queue.push_back(child_id);
+                    }
+                }
+            }
+        }
 
         TopoSortResult {
             order,

@@ -350,7 +350,18 @@ impl<W: Write> RowSink for SqlRenderer<W> {
             && self.options.dialect == SqlDialect::Postgres
             && !self.options.no_copy
             && !has_identity;
-        let batch_size = self.options.batch_size.max(1);
+        // SQL Server enforces a hard 1,000-row limit per multi-row INSERT VALUES
+        // statement (Error 10738).
+        let batch_size = if self.options.dialect == SqlDialect::Mssql {
+            self.options.batch_size.clamp(1, 1000)
+        } else {
+            self.options.batch_size.max(1)
+        };
+        let row_batch = if data_enabled && !use_copy {
+            RowBatch::with_capacity(batch_size, batch_size.saturating_mul(64))
+        } else {
+            RowBatch::with_capacity(0, 0)
+        };
         self.table = Some(TableState {
             quoted_table: ddl::qualified_table(
                 self.options.dialect,
@@ -361,7 +372,7 @@ impl<W: Write> RowSink for SqlRenderer<W> {
             use_copy,
             batch_size,
             insert_columns: None,
-            row_batch: RowBatch::with_capacity(batch_size, batch_size.saturating_mul(64)),
+            row_batch,
             copy_batch: String::new(),
             copy_rows: 0,
             identity_insert: None,
@@ -587,19 +598,29 @@ fn boolean_literal(dialect: SqlDialect, value: bool) -> &'static str {
 }
 
 /// Render a fixed-point `{ minor, scale }` value as `123.45` (or a bare
-/// integer when `scale` is `0`), without going through floating point.
+/// integer when `scale` is `0`), without going through floating point or
+/// overflowing `10i128.pow(scale)` on scales `>= 39`.
 fn write_decimal(f: &mut fmt::Formatter<'_>, minor: i128, scale: u32) -> fmt::Result {
     if scale == 0 {
         return write!(f, "{minor}");
     }
-    let divisor = 10i128.pow(scale);
     if minor < 0 {
         f.write_str("-")?;
     }
-    let magnitude = minor.unsigned_abs();
-    let whole = magnitude / divisor as u128;
-    let fraction = magnitude % divisor as u128;
-    write!(f, "{whole}.{fraction:0width$}", width = scale as usize)
+    let scale = scale as usize;
+    let digits = minor.unsigned_abs().to_string();
+    if digits.len() <= scale {
+        f.write_str("0.")?;
+        for _ in 0..(scale - digits.len()) {
+            f.write_str("0")?;
+        }
+        f.write_str(&digits)
+    } else {
+        let split = digits.len() - scale;
+        f.write_str(&digits[..split])?;
+        f.write_str(".")?;
+        f.write_str(&digits[split..])
+    }
 }
 
 /// Render a bytes value as the dialect's binary-string-literal syntax.
@@ -615,7 +636,7 @@ fn write_bytes_literal(
             f.write_str("'")
         }
         SqlDialect::Postgres => {
-            f.write_str("'\\x")?;
+            f.write_str("E'\\\\x")?;
             write_hex(f, bytes)?;
             f.write_str("'")
         }

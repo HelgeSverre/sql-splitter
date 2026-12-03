@@ -17,7 +17,7 @@ use regex::Regex;
 static CREATE_TABLE_NAME_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
         r#"(?ix)
-        CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?
+        CREATE\s+(?:(?:GLOBAL|LOCAL)\s+)?(?:TEMP(?:ORARY)?|UNLOGGED)?\s*TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?
         (
             (?:(?:\[(?:[^\]]|\]\])*\]|`(?:[^`]|``)*`|"(?:[^"]|"")*"|[^\s().,;]+)\s*\.\s*)*
             (?:\[(?:[^\]]|\]\])*\]|`(?:[^`]|``)*`|"(?:[^"]|"")*"|[^\s().,;]+)
@@ -43,10 +43,13 @@ static ALTER_TABLE_NAME_RE: Lazy<Regex> = Lazy::new(|| {
 });
 
 /// Regex for column definition
-/// Supports: `column` (MySQL), "column" (PostgreSQL), [column] (MSSQL), column (unquoted)
+/// Supports: `column` (MySQL), "column" (PostgreSQL), [column] (MSSQL), column (unquoted),
+/// and bracketed/quoted types such as `[int]`, `[nvarchar](255)`, `"public"."status"`.
 static COLUMN_DEF_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"^\s*[\[`"]?([^\[\]`"\s,]+)[\]`"]?\s+(\w+(?:\([^)]+\))?(?:\s+unsigned)?)"#)
-        .unwrap()
+    Regex::new(
+        r#"^\s*(\[(?:[^\]]|\]\])*\]|`(?:[^`]|``)*`|"(?:[^"]|"")*"|[^\[\]`"\s,]+)\s+((?:\[(?:[^\]]|\]\])*\]|"(?:[^"]|"")*"(?:\s*\.\s*"(?:[^"]|"")*")?|\w+(?:\.\w+)?)(?:\s*\([^)]+\))?(?:\s+(?i:unsigned))?)"#,
+    )
+    .unwrap()
 });
 
 /// Regex for PRIMARY KEY constraint
@@ -59,7 +62,7 @@ static PRIMARY_KEY_RE: Lazy<Regex> = Lazy::new(|| {
 static INLINE_PRIMARY_KEY_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)\bPRIMARY\s+KEY\b").unwrap());
 
-/// Regex for FOREIGN KEY constraint with optional constraint name
+/// Regex for FOREIGN KEY constraint with optional constraint name and optional referenced columns
 /// Supports: `name` (MySQL), "name" (PostgreSQL), [name] (MSSQL), name (unquoted)
 static FOREIGN_KEY_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
@@ -69,7 +72,34 @@ static FOREIGN_KEY_RE: Lazy<Regex> = Lazy::new(|| {
         (
             (?:(?:\[(?:[^\]]|\]\])*\]|`(?:[^`]|``)*`|"(?:[^"]|"")*"|[^\s().,;]+)\s*\.\s*)*
             (?:\[(?:[^\]]|\]\])*\]|`(?:[^`]|``)*`|"(?:[^"]|"")*"|[^\s().,;]+)
-        )\s*\(([^)]+)\)
+        )
+        (?:\s*\(([^)]+)\))?
+        "#,
+    )
+    .unwrap()
+});
+
+/// Regex for inline column-level `REFERENCES table [(col)]` foreign key
+static INLINE_REFERENCES_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r#"(?ix)
+        \bREFERENCES\s+
+        (
+            (?:(?:\[(?:[^\]]|\]\])*\]|`(?:[^`]|``)*`|"(?:[^"]|"")*"|[^\s().,;]+)\s*\.\s*)*
+            (?:\[(?:[^\]]|\]\])*\]|`(?:[^`]|``)*`|"(?:[^"]|"")*"|[^\s().,;]+)
+        )
+        (?:\s*\(([^)]+)\))?
+        "#,
+    )
+    .unwrap()
+});
+
+/// Regex for `ALTER TABLE ... ADD [CONSTRAINT name] UNIQUE (cols)`
+static ALTER_UNIQUE_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r#"(?ix)
+        \bADD\s+(?:CONSTRAINT\s+[\[`"]?([^\[\]`"\s]+)[\]`"]?\s+)?
+        UNIQUE\s*(?:CLUSTERED\s+|NONCLUSTERED\s+)?\(([^)]+)\)
         "#,
     )
     .unwrap()
@@ -143,10 +173,48 @@ impl SchemaBuilder {
         let table_name = extract_alter_table_name(stmt)?;
         let table_id = self.schema.get_table_id(&table_name)?;
 
-        // Parse any FK constraints added by ALTER TABLE
-        for fk in parse_foreign_keys(stmt) {
-            if let Some(table) = self.schema.table_mut(table_id) {
-                // Resolve column names to IDs
+        if let Some(table) = self.schema.table_mut(table_id) {
+            // Parse PRIMARY KEY constraints added via ALTER TABLE (standard in pg_dump and MSSQL)
+            if let Some(pk_cols) = parse_primary_key_constraint(stmt) {
+                for col_name in pk_cols {
+                    if let Some(col) = table
+                        .columns
+                        .iter_mut()
+                        .find(|c| c.name.eq_ignore_ascii_case(&col_name))
+                    {
+                        col.is_primary_key = true;
+                        if !table.primary_key.contains(&col.ordinal) {
+                            table.primary_key.push(col.ordinal);
+                        }
+                    }
+                }
+            }
+
+            // Parse UNIQUE constraints added via ALTER TABLE
+            for caps in ALTER_UNIQUE_RE.captures_iter(stmt) {
+                let name = caps.get(1).map(|m| m.as_str().to_string());
+                let columns = caps
+                    .get(2)
+                    .map(|m| parse_column_list(m.as_str()))
+                    .unwrap_or_default();
+                if !columns.is_empty() {
+                    if let [only_column] = columns.as_slice() {
+                        if let Some(col) = table
+                            .columns
+                            .iter_mut()
+                            .find(|c| c.name.eq_ignore_ascii_case(only_column))
+                        {
+                            col.is_unique = true;
+                        }
+                    }
+                    table
+                        .unique_constraints
+                        .push(UniqueConstraint { name, columns });
+                }
+            }
+
+            // Parse any FK constraints added by ALTER TABLE
+            for fk in parse_foreign_keys(stmt) {
                 let mut resolved_fk = fk;
                 resolved_fk.columns = resolved_fk
                     .column_names
@@ -386,20 +454,31 @@ fn parse_table_body(body: &str, table: &mut TableSchema) {
             continue;
         }
 
-        // Check if this is a constraint or a column
+        // Check if this is a table-level constraint or a column definition.
+        // Require whitespace or `(` after keywords so columns like
+        // `constraint_id` are not misclassified as constraints.
         let upper = trimmed.to_uppercase();
-        if upper.starts_with("PRIMARY KEY")
-            || upper.starts_with("CONSTRAINT")
-            || upper.starts_with("FOREIGN KEY")
-            || upper.starts_with("KEY ")
-            || upper.starts_with("INDEX ")
-            || upper.starts_with("UNIQUE ")
-            || upper.starts_with("FULLTEXT ")
-            || upper.starts_with("SPATIAL ")
-            || upper.starts_with("CHECK ")
+        let is_constraint_kw = |kw: &str| {
+            upper.starts_with(kw)
+                && upper[kw.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_whitespace() || c == '(')
+        };
+        if is_constraint_kw("PRIMARY")
+            || is_constraint_kw("CONSTRAINT")
+            || is_constraint_kw("FOREIGN")
+            || is_constraint_kw("KEY")
+            || is_constraint_kw("INDEX")
+            || is_constraint_kw("UNIQUE")
+            || is_constraint_kw("FULLTEXT")
+            || is_constraint_kw("SPATIAL")
+            || is_constraint_kw("CHECK")
         {
+            let mut matched_pk_or_fk = false;
             // Parse constraints
             if let Some(pk_cols) = parse_primary_key_constraint(trimmed) {
+                matched_pk_or_fk = true;
                 for col_name in pk_cols {
                     if let Some(col) = table
                         .columns
@@ -414,7 +493,11 @@ fn parse_table_body(body: &str, table: &mut TableSchema) {
                 }
             }
 
-            for fk in parse_foreign_keys(trimmed) {
+            let parsed_fks = parse_foreign_keys(trimmed);
+            if !parsed_fks.is_empty() {
+                matched_pk_or_fk = true;
+            }
+            for fk in parsed_fks {
                 let mut resolved_fk = fk;
                 resolved_fk.columns = resolved_fk
                     .column_names
@@ -424,9 +507,13 @@ fn parse_table_body(body: &str, table: &mut TableSchema) {
                 table.foreign_keys.push(resolved_fk);
             }
 
-            // Parse inline indexes (INDEX, KEY, UNIQUE INDEX, UNIQUE KEY)
-            if let Some(idx) = parse_inline_index(trimmed) {
-                table.indexes.push(idx);
+            // Parse inline indexes (INDEX, KEY, UNIQUE INDEX, UNIQUE KEY).
+            // Skip when this clause was already a PRIMARY KEY or FOREIGN KEY so
+            // `PRIMARY KEY CLUSTERED (id)` does not create a bogus `CLUSTERED` index.
+            if !matched_pk_or_fk {
+                if let Some(idx) = parse_inline_index(trimmed) {
+                    table.indexes.push(idx);
+                }
             }
 
             // Parse a bare table-level UNIQUE (col, ...) constraint, marking a
@@ -450,7 +537,7 @@ fn parse_table_body(body: &str, table: &mut TableSchema) {
             }
         } else {
             // Parse column definition
-            if let Some((col, inline_check)) =
+            if let Some((mut col, inline_check)) =
                 parse_column_def(trimmed, ColumnId(table.columns.len() as u16))
             {
                 if let Some(expression) = inline_check {
@@ -460,15 +547,33 @@ fn parse_table_body(body: &str, table: &mut TableSchema) {
                     });
                 }
 
+                // Check for inline column-level `REFERENCES parent(col)` FK
+                if let Some(caps) = INLINE_REFERENCES_RE.captures(trimmed) {
+                    if let Some(ref_table) = caps
+                        .get(1)
+                        .and_then(|m| normalize_qualified_identifier(m.as_str()))
+                    {
+                        let ref_cols = caps
+                            .get(2)
+                            .map(|m| parse_column_list(m.as_str()))
+                            .unwrap_or_default();
+                        table.foreign_keys.push(ForeignKey {
+                            name: None,
+                            columns: vec![col.ordinal],
+                            column_names: vec![col.name.clone()],
+                            referenced_table: ref_table,
+                            referenced_columns: ref_cols,
+                            referenced_table_id: None,
+                        });
+                    }
+                }
+
                 // Check for inline PRIMARY KEY
                 if INLINE_PRIMARY_KEY_RE.is_match(trimmed) {
-                    let mut col = col;
                     col.is_primary_key = true;
                     table.primary_key.push(col.ordinal);
-                    table.columns.push(col);
-                } else {
-                    table.columns.push(col);
                 }
+                table.columns.push(col);
             }
         }
     }
@@ -538,8 +643,9 @@ pub fn split_table_body(body: &str) -> Vec<String> {
 fn parse_column_def(def: &str, ordinal: ColumnId) -> Option<(Column, Option<String>)> {
     let caps = COLUMN_DEF_RE.captures(def)?;
     let whole = caps.get(0)?;
-    let name = caps.get(1)?.as_str().to_string();
-    let type_str = parse_column_type(caps.get(2)?.as_str(), &def[whole.end()..]);
+    let name = strip_quotes(caps.get(1)?.as_str());
+    let raw_type = clean_type_token(caps.get(2)?.as_str());
+    let type_str = parse_column_type(&raw_type, &def[whole.end()..]);
 
     let col_type = ColumnType::from_mysql_type(&type_str);
     let is_nullable = !NOT_NULL_RE.is_match(def);
@@ -829,11 +935,15 @@ fn parse_unique_constraint(constraint: &str) -> Option<UniqueConstraint> {
         i = 2;
     }
 
-    if !tokens.get(i)?.eq_ignore_ascii_case("UNIQUE") {
+    let tok = tokens.get(i)?;
+    let cols_token = if tok.eq_ignore_ascii_case("UNIQUE") {
+        tokens.get(i + 1)?
+    } else if tok.len() > 6 && tok[..6].eq_ignore_ascii_case("UNIQUE") && tok.as_bytes()[6] == b'('
+    {
+        &tok[6..]
+    } else {
         return None;
-    }
-
-    let cols_token = tokens.get(i + 1)?;
+    };
     if !cols_token.starts_with('(') {
         // Not a bare `UNIQUE (cols)` constraint (e.g. `UNIQUE INDEX ...` or
         // `UNIQUE KEY ...`, handled separately by `parse_inline_index`).
@@ -858,11 +968,14 @@ fn parse_check_constraint(constraint: &str) -> Option<CheckConstraint> {
         i = 2;
     }
 
-    if !tokens.get(i)?.eq_ignore_ascii_case("CHECK") {
+    let tok = tokens.get(i)?;
+    let expr_token = if tok.eq_ignore_ascii_case("CHECK") {
+        tokens.get(i + 1)?
+    } else if tok.len() > 5 && tok[..5].eq_ignore_ascii_case("CHECK") && tok.as_bytes()[5] == b'(' {
+        &tok[5..]
+    } else {
         return None;
-    }
-
-    let expr_token = tokens.get(i + 1)?;
+    };
     if !expr_token.starts_with('(') {
         return None;
     }
@@ -916,7 +1029,7 @@ fn parse_foreign_keys(stmt: &str) -> Vec<ForeignKey> {
             .map(|m| parse_column_list(m.as_str()))
             .unwrap_or_default();
 
-        if !local_cols.is_empty() && !ref_table.is_empty() && !ref_cols.is_empty() {
+        if !local_cols.is_empty() && !ref_table.is_empty() {
             fks.push(ForeignKey {
                 name,
                 columns: Vec::new(), // Will be resolved later
@@ -931,18 +1044,59 @@ fn parse_foreign_keys(stmt: &str) -> Vec<ForeignKey> {
     fks
 }
 
-/// Parse a comma-separated column list, stripping quotes (backticks, double quotes, brackets)
+/// Strip MSSQL `[type]` brackets around the type base name (e.g. `[nvarchar](255)` -> `nvarchar(255)`).
+fn clean_type_token(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(close) = rest.find(']') {
+            let base = &rest[..close];
+            let suffix = rest[close + 1..].trim_start();
+            return format!("{base}{suffix}");
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Parse a comma-separated column list, stripping quotes (backticks, double quotes, brackets),
+/// sort direction (`ASC`/`DESC`), `COLLATE <name>`, and MySQL prefix lengths (`col(50)`).
 pub fn parse_column_list(s: &str) -> Vec<String> {
     s.split(',')
-        .map(|c| {
-            c.trim()
-                .trim_matches('`')
-                .trim_matches('"')
-                .trim_matches('[')
-                .trim_matches(']')
-                .to_string()
+        .filter_map(|c| {
+            let mut item = c.trim();
+            if item.is_empty() {
+                return None;
+            }
+            // Strip trailing ASC / DESC (MSSQL / PG / SQLite)
+            for suffix in [" ASC", " DESC", " asc", " desc", "\tASC", "\tDESC"] {
+                if item.len() > suffix.len()
+                    && item[item.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+                {
+                    item = item[..item.len() - suffix.len()].trim_end();
+                }
+            }
+            // Strip COLLATE <collation>
+            if let Some(pos) = item.to_ascii_uppercase().find(" COLLATE ") {
+                item = item[..pos].trim_end();
+            }
+            // Strip MySQL prefix length `col(50)` or `` `col`(50) ``
+            if item.ends_with(')') {
+                if let Some(open) = item.rfind('(') {
+                    if item[open + 1..item.len() - 1]
+                        .trim()
+                        .bytes()
+                        .all(|b| b.is_ascii_digit())
+                    {
+                        item = item[..open].trim_end();
+                    }
+                }
+            }
+            let cleaned = strip_quotes(item);
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(cleaned)
+            }
         })
-        .filter(|c| !c.is_empty())
         .collect()
 }
 

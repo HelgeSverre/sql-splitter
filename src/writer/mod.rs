@@ -147,9 +147,15 @@ impl ProfiledFile {
             // &mut self without cloning the data.
             let pending = std::mem::take(&mut self.buf);
             let result = self.write_to_file(&pending);
-            // Keep the allocation for the next fill.
+            // Keep the allocation for the next fill, but shrink if the active
+            // I/O profile was upgraded from a large SlowSeek/SlowOps buffer
+            // down to a smaller Ssd buffer.
             self.buf = pending;
             self.buf.clear();
+            let target_cap = self.values.file_buf();
+            if self.buf.capacity() > target_cap.saturating_mul(2) {
+                self.buf.shrink_to(target_cap);
+            }
             result?;
         }
         Ok(())
