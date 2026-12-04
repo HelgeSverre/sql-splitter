@@ -2196,23 +2196,7 @@ impl Converter {
 
     /// Strip PostgreSQL type casts (::type and ::regclass)
     fn strip_postgres_casts(&self, stmt: &str) -> String {
-        use once_cell::sync::Lazy;
-        use regex::Regex;
-
-        // Match explicit multi-word PostgreSQL type names (so trailing SQL
-        // constraints such as `NOT NULL` or `UNIQUE` are never consumed), OR a
-        // single/schema-qualified type name, with optional `(p)` and `[]` array
-        // brackets.
-        static RE_CAST: Lazy<Regex> = Lazy::new(|| {
-            Regex::new(
-                r#"(?i)::(?:character\s+varying|double\s+precision|bit\s+varying|timestamp(?:\s*\(\s*\d+\s*\))?\s+(?:with|without)\s+time\s+zone|time(?:\s*\(\s*\d+\s*\))?\s+(?:with|without)\s+time\s+zone|(?:[a-zA-Z_][a-zA-Z0-9_]*|"(?:[^"]|"")*")(?:\s*\.\s*(?:[a-zA-Z_][a-zA-Z0-9_]*|"(?:[^"]|"")*"))*)(?:\s*\([^)]*\))?(?:\[\])*"#,
-            )
-            .unwrap()
-        });
-
-        // Only outside string literals: a value like '2001:db8::1' or
-        // 'a::b text' must keep its ':: …' rather than have it stripped.
-        map_outside_string_literals(stmt, |seg| RE_CAST.replace_all(seg, "").into_owned())
+        crate::parser::sql_lex::strip_postgres_casts(stmt)
     }
 
     /// Convert nextval('sequence') to NULL or remove (AUTO_INCREMENT handles it)
@@ -2327,17 +2311,7 @@ impl Converter {
 
     /// Strip schema prefix from table names (e.g., public.users -> users)
     fn strip_schema_prefix(&self, stmt: &str) -> String {
-        use once_cell::sync::Lazy;
-        use regex::Regex;
-
-        // Match schema.table patterns (with optional quotes)
-        // Handle: public.table, "public"."table", public."table"
-        static RE_SCHEMA: Lazy<Regex> =
-            Lazy::new(|| Regex::new(r#"(?i)\b(public|pg_catalog|pg_temp)\s*\.\s*"#).unwrap());
-
-        // Only outside string literals so a value like 'see public.docs' keeps
-        // its text.
-        map_outside_string_literals(stmt, |seg| RE_SCHEMA.replace_all(seg, "").into_owned())
+        crate::parser::sql_lex::strip_postgres_schema_prefix(stmt)
     }
 
     /// Convert MSSQL GETDATE() to CURRENT_TIMESTAMP
@@ -2402,7 +2376,7 @@ impl Converter {
         while i < bytes.len() {
             if bytes[i] == b'\'' {
                 // A string literal: skip it whole so its contents are preserved.
-                i = skip_sql_string_literal(bytes, i);
+                i = crate::parser::sql_lex::skip_single_quoted_literal(bytes, i, false);
             } else if matches!(bytes[i], b'N' | b'n')
                 && bytes.get(i + 1) == Some(&b'\'')
                 && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
@@ -2747,26 +2721,6 @@ fn write_header(
     Ok(())
 }
 
-/// Advance past a single-quoted SQL string literal starting at `start` (the
-/// opening quote), returning the index just past the closing quote. A doubled
-/// `''` is an escaped quote that keeps the string open. An unterminated literal
-/// consumes to the end. `bytes[start]` must be `'`.
-fn skip_sql_string_literal(bytes: &[u8], start: usize) -> usize {
-    let mut i = start + 1;
-    while i < bytes.len() {
-        if bytes[i] == b'\'' {
-            if bytes.get(i + 1) == Some(&b'\'') {
-                i += 2; // escaped quote, stay inside the string
-            } else {
-                return i + 1; // closing quote
-            }
-        } else {
-            i += 1;
-        }
-    }
-    i
-}
-
 fn pg_quote_ident(name: &str) -> String {
     // If the name needs quoting (non-lowercase, special chars, or starts with digit),
     // wrap in double quotes. Otherwise return as-is for readability.
@@ -2783,27 +2737,9 @@ fn pg_quote_ident(name: &str) -> String {
 }
 
 /// Apply `f` to every span of `stmt` that lies outside a single-quoted string
-/// literal, copying the literals through verbatim. Used to keep statement-level
-/// rewrites (cast/schema-prefix stripping) from mangling string *data*.
-fn map_outside_string_literals(stmt: &str, f: impl Fn(&str) -> String) -> String {
-    let bytes = stmt.as_bytes();
-    let mut out = String::with_capacity(stmt.len());
-    let mut i = 0;
-    let mut seg_start = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\'' {
-            // Flush the preceding non-string span through `f`.
-            out.push_str(&f(&stmt[seg_start..i]));
-            let lit_end = skip_sql_string_literal(bytes, i);
-            out.push_str(&stmt[i..lit_end]); // literal, verbatim
-            i = lit_end;
-            seg_start = i;
-        } else {
-            i += 1;
-        }
-    }
-    out.push_str(&f(&stmt[seg_start..]));
-    out
+/// literal, copying the literals through verbatim.
+fn map_outside_string_literals(stmt: &str, f: impl FnMut(&str) -> String) -> String {
+    crate::parser::sql_lex::map_outside_single_quotes(stmt, false, f)
 }
 
 /// Rewrite one self-delimiting identifier quote (`` ` `` or `"`) into

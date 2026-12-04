@@ -456,20 +456,10 @@ impl<'a> DumpLoader<'a> {
             return false;
         }
 
-        // Convert the statement for DuckDB (for fallback)
-        let duckdb_sql = match self.convert_insert(stmt, dialect) {
-            Ok(sql) => sql,
-            Err(_) => return false,
-        };
-
         // Queue the rows
-        if let Some(mut batch) = batch_mgr.queue_insert(
-            &parsed.table,
-            parsed.columns,
-            parsed.rows,
-            duckdb_sql,
-            dialect,
-        ) {
+        if let Some(mut batch) =
+            batch_mgr.queue_insert(&parsed.table, parsed.columns, parsed.rows, dialect)
+        {
             // Batch is ready to flush
             if let Err(e) = flush_batch(self.conn, &mut batch, stats, failed_tables) {
                 if stats.warnings.len() < 100 {
@@ -952,15 +942,6 @@ impl<'a> DumpLoader<'a> {
 
     /// Strip PostgreSQL-specific syntax
     fn strip_postgres_syntax(stmt: &str) -> String {
-        // Remove type casts (explicit multi-word PG types + optional `(p)` and `[]`,
-        // without eating trailing `NOT NULL` / `UNIQUE` constraints).
-        static RE_CAST: Lazy<Regex> = Lazy::new(|| {
-            Regex::new(
-                r#"(?i)::(?:character\s+varying|double\s+precision|bit\s+varying|timestamp(?:\s*\(\s*\d+\s*\))?\s+(?:with|without)\s+time\s+zone|time(?:\s*\(\s*\d+\s*\))?\s+(?:with|without)\s+time\s+zone|(?:[a-zA-Z_][a-zA-Z0-9_]*|"(?:[^"]|"")*")(?:\s*\.\s*(?:[a-zA-Z_][a-zA-Z0-9_]*|"(?:[^"]|"")*"))*)(?:\s*\([^)]*\))?(?:\[\])*"#,
-            )
-            .unwrap()
-        });
-
         // Remove nextval() - DuckDB handles sequences differently
         static RE_NEXTVAL: Lazy<Regex> =
             Lazy::new(|| Regex::new(r"(?i)\s*DEFAULT\s+nextval\s*\([^)]+\)").unwrap());
@@ -977,7 +958,7 @@ impl<'a> DumpLoader<'a> {
         static RE_WITH: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\s*WITH\s*\([^)]+\)").unwrap());
 
         static QUOTE_SAFE_RULES: &[Rule] = &[
-            (&RE_CAST, ""),
+            (&crate::parser::sql_lex::RE_POSTGRES_CAST, ""),
             (&RE_NOW, "DEFAULT CURRENT_TIMESTAMP"),
             (&RE_INHERITS, ""),
             (&RE_WITH, ""),
@@ -987,22 +968,17 @@ impl<'a> DumpLoader<'a> {
         // such as `'See public.users'` or `'::1'` is never modified, then strip
         // `DEFAULT nextval('seq_name')` (which spans a quoted sequence name).
         let stripped = Self::strip_schema_prefix(stmt);
-        let cast_stripped = map_outside_single_quotes(&stripped, |seg| {
-            apply_rules(QUOTE_SAFE_RULES, seg).into_owned()
-        });
+        let cast_stripped =
+            crate::parser::sql_lex::map_outside_single_quotes(&stripped, false, |seg| {
+                apply_rules(QUOTE_SAFE_RULES, seg).into_owned()
+            });
         RE_NEXTVAL.replace_all(&cast_stripped, "").into_owned()
     }
 
     /// Strip schema prefix (e.g., public.users or "public"."users" -> users)
     /// outside single-quoted string literals.
     fn strip_schema_prefix(stmt: &str) -> String {
-        static RE_SCHEMA: Lazy<Regex> = Lazy::new(|| {
-            Regex::new(
-                r#"(?i)(?:"(public|pg_catalog|pg_temp)"|\b(public|pg_catalog|pg_temp))\s*\.\s*"#,
-            )
-            .unwrap()
-        });
-        map_outside_single_quotes(stmt, |seg| RE_SCHEMA.replace_all(seg, "").into_owned())
+        crate::parser::sql_lex::strip_postgres_schema_prefix(stmt)
     }
 
     /// Strip MSSQL schema prefix (dbo., etc.) for both CREATE TABLE and INSERT
@@ -1013,7 +989,9 @@ impl<'a> DumpLoader<'a> {
             Regex::new(r#"(?i)(?:"(dbo|master|tempdb|model|msdb)"|\b(dbo|master|tempdb|model|msdb))\s*\.\s*"#)
                 .unwrap()
         });
-        map_outside_single_quotes(stmt, |seg| RE_SCHEMA.replace_all(seg, "").into_owned())
+        crate::parser::sql_lex::map_outside_single_quotes(stmt, false, |seg| {
+            RE_SCHEMA.replace_all(seg, "").into_owned()
+        })
     }
 
     /// Strip MSSQL-specific syntax
@@ -1128,42 +1106,6 @@ impl<'a> DumpLoader<'a> {
             1
         }
     }
-}
-
-/// Apply `f` only to segments outside single-quoted SQL string literals.
-fn map_outside_single_quotes(stmt: &str, mut f: impl FnMut(&str) -> String) -> String {
-    let bytes = stmt.as_bytes();
-    let mut out = String::with_capacity(stmt.len());
-    let mut i = 0;
-    let mut seg_start = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\'' {
-            if i > seg_start {
-                out.push_str(&f(&stmt[seg_start..i]));
-            }
-            let lit_start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\'' {
-                    if bytes.get(i + 1) == Some(&b'\'') {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            out.push_str(&stmt[lit_start..i]);
-            seg_start = i;
-        } else {
-            i += 1;
-        }
-    }
-    if seg_start < bytes.len() {
-        out.push_str(&f(&stmt[seg_start..]));
-    }
-    out
 }
 
 #[cfg(test)]

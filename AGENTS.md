@@ -91,10 +91,8 @@ from old benchmark or test-count snapshots.
 
 ### Entry points and command layer
 
-- `src/main.rs` is the binary entry point.
-- `src/lib.rs` exposes the library API. The binary currently declares the same
-  source modules separately, so check both crate targets when changing module
-  visibility or conditional compilation.
+- `src/main.rs` is the thin binary entry point that delegates to `sql_splitter::cmd`.
+- `src/lib.rs` exposes the library API and owns all crate module declarations.
 - `src/cmd/` owns Clap arguments, input validation, command orchestration, and
   process exit codes. Business logic belongs in the domain modules, not in the
   argument structs.

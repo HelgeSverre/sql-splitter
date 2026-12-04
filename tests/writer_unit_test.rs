@@ -268,3 +268,48 @@ fn case_only_table_name_variants_do_not_collide() {
     assert!(all.contains("VALUES (1)"), "Users data lost: {all}");
     assert!(all.contains("VALUES (2)"), "users data lost: {all}");
 }
+
+/// Splitting a dump with hundreds of interleaved tables must stay below the OS
+/// open-file-descriptor limit and preserve every table's statement order when
+/// evicted descriptors are reopened in append mode.
+#[test]
+fn many_interleaved_tables_survive_fd_eviction_and_preserve_order() {
+    let temp_dir = TempDir::new().unwrap();
+    let profile = WriterProfile {
+        writers: 1,
+        flush_chunk: 64,
+        file_buf: 64,
+        stage_cap: 256,
+    };
+    let values = Arc::new(ProfileValues::new(&profile));
+    let mut writers = ParallelWriters::new(
+        temp_dir.path().to_path_buf(),
+        1,
+        16,
+        Compression::None,
+        values,
+    )
+    .unwrap();
+
+    const NUM_TABLES: usize = 300;
+    for pass in 0..3 {
+        for t in 0..NUM_TABLES {
+            let table = format!("tbl_{t:04}");
+            let stmt = format!("INSERT INTO {table} VALUES ({pass}, 'payload-{t:04}-{pass}');");
+            writers.write(&table, stmt.as_bytes(), b"");
+        }
+    }
+    writers.finish().unwrap();
+
+    for t in 0..NUM_TABLES {
+        let table = format!("tbl_{t:04}");
+        let path = temp_dir.path().join(format!("{table}.sql"));
+        let content = std::fs::read_to_string(&path).unwrap();
+        let expected = format!(
+            "INSERT INTO {table} VALUES (0, 'payload-{t:04}-0');\n\
+             INSERT INTO {table} VALUES (1, 'payload-{t:04}-1');\n\
+             INSERT INTO {table} VALUES (2, 'payload-{t:04}-2');\n"
+        );
+        assert_eq!(content, expected, "mismatch for {table}");
+    }
+}

@@ -26,10 +26,8 @@ pub struct InsertBatch {
     pub columns: Option<Vec<String>>,
     /// Accumulated rows (each row is a Vec of ParsedValue)
     pub rows: Vec<Vec<ParsedValue>>,
-    /// Original SQL statements for fallback execution
-    pub statements: Vec<String>,
-    /// Number of rows contributed by each statement
-    pub rows_per_statement: Vec<usize>,
+    /// Number of INSERT statements folded into this batch
+    pub statement_count: usize,
 }
 
 impl InsertBatch {
@@ -40,8 +38,7 @@ impl InsertBatch {
             dialect,
             columns,
             rows: Vec::new(),
-            statements: Vec::new(),
-            rows_per_statement: Vec::new(),
+            statement_count: 0,
         }
     }
 
@@ -53,8 +50,7 @@ impl InsertBatch {
     /// Clear the batch
     pub fn clear(&mut self) {
         self.rows.clear();
-        self.statements.clear();
-        self.rows_per_statement.clear();
+        self.statement_count = 0;
     }
 }
 
@@ -87,10 +83,8 @@ impl BatchManager {
         table: &str,
         columns: Option<Vec<String>>,
         rows: Vec<Vec<ParsedValue>>,
-        original_sql: String,
         dialect: SqlDialect,
     ) -> Option<InsertBatch> {
-        let row_count = rows.len();
         let key = (table.to_string(), columns.clone(), dialect);
 
         let batch = self
@@ -99,8 +93,7 @@ impl BatchManager {
             .or_insert_with(|| InsertBatch::new(table.to_string(), columns, dialect));
 
         batch.rows.extend(rows);
-        batch.statements.push(original_sql);
-        batch.rows_per_statement.push(row_count);
+        batch.statement_count += 1;
 
         // Check if we need to flush
         if batch.rows.len() >= self.max_rows_per_batch {
@@ -440,7 +433,7 @@ fn try_appender_insert(
     match appended {
         Ok(()) => {
             conn.execute_batch("COMMIT")?;
-            stats.insert_statements += batch.statements.len();
+            stats.insert_statements += batch.statement_count;
             stats.rows_inserted += batch.rows.len() as u64;
             Ok(true)
         }
@@ -467,7 +460,7 @@ fn try_batch_insert(
     // Execute the batched INSERT (within the loader's transaction context)
     match conn.execute(&batch_sql, []) {
         Ok(_) => {
-            stats.insert_statements += batch.statements.len();
+            stats.insert_statements += batch.statement_count;
             stats.rows_inserted += batch.rows.len() as u64;
             Ok(true)
         }
@@ -555,13 +548,7 @@ mod tests {
             },
         ]];
 
-        let result = mgr.queue_insert(
-            "users",
-            None,
-            rows,
-            "INSERT INTO users VALUES (1, 'test')".to_string(),
-            SqlDialect::MySql,
-        );
+        let result = mgr.queue_insert("users", None, rows, SqlDialect::MySql);
         assert!(result.is_none()); // Not ready yet
         assert!(mgr.has_pending());
     }
@@ -573,12 +560,13 @@ mod tests {
         let rows1 = vec![vec![ParsedValue::Integer(1)]];
         let rows2 = vec![vec![ParsedValue::Integer(2)], vec![ParsedValue::Integer(3)]];
 
-        mgr.queue_insert("test", None, rows1, "SQL1".to_string(), SqlDialect::MySql);
-        let result = mgr.queue_insert("test", None, rows2, "SQL2".to_string(), SqlDialect::MySql);
+        mgr.queue_insert("test", None, rows1, SqlDialect::MySql);
+        let result = mgr.queue_insert("test", None, rows2, SqlDialect::MySql);
 
         assert!(result.is_some());
         let batch = result.unwrap();
         assert_eq!(batch.row_count(), 3);
+        assert_eq!(batch.statement_count, 2);
     }
 
     #[test]
@@ -648,10 +636,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         let mut batch = InsertBatch::new("ghost_table".to_string(), None, SqlDialect::MySql);
         batch.rows.push(vec![ParsedValue::Integer(1)]);
-        batch
-            .statements
-            .push("INSERT INTO ghost_table VALUES (1)".to_string());
-        batch.rows_per_statement.push(1);
+        batch.statement_count = 1;
 
         let mut stats = ImportStats::default();
         let mut failed_tables = std::collections::HashSet::new();

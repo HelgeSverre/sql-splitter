@@ -1,5 +1,6 @@
 pub mod mysql_insert;
 pub mod postgres_copy;
+pub(crate) mod sql_lex;
 
 // Re-export types for bulk loading (consumed by the duckdb loader and by
 // library users; the bin target without duckdb-query doesn't use them)
@@ -1205,6 +1206,57 @@ impl<R: Read> Parser<R> {
                 let result = self.buf[start..].to_vec();
                 self.buf_pos = self.buf.len();
                 return Ok(Some(result));
+            }
+        }
+    }
+
+    /// Stream the active PostgreSQL `COPY ... FROM stdin` data block in
+    /// line-aligned chunks bounded by `max_bytes`.
+    ///
+    /// Returns `Ok(Some((bytes, is_final)))` where `is_final` is `true` once
+    /// the `\.` terminator line (or EOF) ends the block and clears
+    /// `in_copy_data`. A single COPY row longer than `max_bytes` is returned
+    /// intact as one chunk rather than split mid-line.
+    pub fn read_copy_chunk(
+        &mut self,
+        max_bytes: usize,
+    ) -> std::io::Result<Option<(Vec<u8>, bool)>> {
+        if !self.in_copy_data {
+            return Ok(None);
+        }
+        let limit = max_bytes.max(1);
+        let mut start = self.buf_pos;
+        let mut scan = self.buf_pos;
+
+        loop {
+            while let Some(rel) = memchr::memchr(b'\n', &self.buf[scan..]) {
+                let nl = scan + rel;
+                let line = &self.buf[scan..=nl];
+                if line == b"\\.\n" || line == b"\\.\r\n" {
+                    self.in_copy_data = false;
+                    let result = self.buf[start..=nl].to_vec();
+                    self.buf_pos = nl + 1;
+                    return Ok(Some((result, true)));
+                }
+                scan = nl + 1;
+                if scan - start >= limit {
+                    let result = self.buf[start..scan].to_vec();
+                    self.buf_pos = scan;
+                    return Ok(Some((result, false)));
+                }
+            }
+
+            let (removed, got_more) = self.grow_buffer(start)?;
+            start -= removed;
+            scan -= removed;
+            if !got_more {
+                self.in_copy_data = false;
+                if start >= self.buf.len() {
+                    return Ok(None);
+                }
+                let result = self.buf[start..].to_vec();
+                self.buf_pos = self.buf.len();
+                return Ok(Some((result, true)));
             }
         }
     }

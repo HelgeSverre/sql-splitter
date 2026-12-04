@@ -453,3 +453,48 @@ fn test_split_merge_mssql_roundtrip() {
     let content = std::fs::read_to_string(&merged_file).unwrap();
     assert!(content.contains("CREATE TABLE") || content.contains("INSERT INTO"));
 }
+
+/// PostgreSQL COPY blocks larger than the 256 KiB streaming chunk size must be
+/// written out without extra blank lines between chunks and with all rows and
+/// the `\.` terminator preserved.
+#[test]
+fn test_splitter_streams_large_postgres_copy_intact() {
+    let temp_dir = TempDir::new().unwrap();
+    let input_file = temp_dir.path().join("copy_large.sql");
+    let output_dir = temp_dir.path().join("output");
+
+    let mut dump = String::from(
+        "CREATE TABLE public.events (id integer, payload text);\n\
+         COPY public.events (id, payload) FROM stdin;\n",
+    );
+    let mut expected_rows = String::new();
+    // ~700 KiB of COPY rows -> spans multiple 256 KiB chunks.
+    let pad = "x".repeat(120);
+    const ROW_COUNT: usize = 5_500;
+    for i in 0..ROW_COUNT {
+        let line = format!("{i}\t{pad}-{i}\n");
+        dump.push_str(&line);
+        expected_rows.push_str(&line);
+    }
+    dump.push_str("\\.\n");
+    dump.push_str("CREATE TABLE public.after_copy (id integer);\n");
+    std::fs::write(&input_file, &dump).unwrap();
+
+    let splitter = Splitter::new(input_file, output_dir.clone()).with_dialect(SqlDialect::Postgres);
+    let stats = splitter.split().unwrap();
+
+    assert_eq!(stats.tables_found, 2);
+    assert!(output_dir.join("public.after_copy.sql").exists());
+
+    let events_sql = std::fs::read_to_string(output_dir.join("public.events.sql")).unwrap();
+    assert!(
+        events_sql.contains(&expected_rows),
+        "streamed COPY rows were corrupted or split by extra newlines"
+    );
+    assert!(
+        events_sql.contains("\\.\n"),
+        "COPY terminator missing from output"
+    );
+    let row_lines = events_sql.lines().filter(|l| l.contains('\t')).count();
+    assert_eq!(row_lines, ROW_COUNT);
+}

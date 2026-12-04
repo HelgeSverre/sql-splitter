@@ -15,7 +15,8 @@ pub use profile::{
 use crate::splitter::Compression;
 use ahash::{AHashMap, AHashSet};
 use std::collections::hash_map::Entry;
-use std::fs::{self, File};
+use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -245,21 +246,16 @@ fn claim_table_filename(table: &str, ext: &str, reserved: &Mutex<AHashSet<String
 }
 
 impl TableSink {
-    /// Create the `<table>.sql[.ext]` file and wrap it in the chosen encoder.
-    #[allow(clippy::too_many_arguments)]
-    fn create(
-        dir: &Path,
-        table: &str,
+    /// Create the file at `path` and wrap it in the chosen encoder.
+    fn create_at(
+        path: &Path,
         format: Compression,
         values: &Arc<ProfileValues>,
         throttle: &Option<Arc<Mutex<Throttle>>>,
         bytes_acked: &Arc<AtomicU64>,
-        reserved_names: &Mutex<AHashSet<String>>,
     ) -> std::io::Result<Self> {
-        let filename = claim_table_filename(table, format.output_extension(), reserved_names);
-        let path = dir.join(filename);
         let file = ProfiledFile::new(
-            File::create(&path)?,
+            File::create(path)?,
             Arc::clone(values),
             throttle.clone(),
             Arc::clone(bytes_acked),
@@ -298,6 +294,23 @@ impl TableSink {
                 ))
             }
         })
+    }
+
+    /// Reopen an already-created uncompressed table file in append mode after
+    /// its descriptor was evicted to stay under the OS open-file limit.
+    fn reopen_raw(
+        path: &Path,
+        values: &Arc<ProfileValues>,
+        throttle: &Option<Arc<Mutex<Throttle>>>,
+        bytes_acked: &Arc<AtomicU64>,
+    ) -> std::io::Result<Self> {
+        let file = OpenOptions::new().append(true).open(path)?;
+        Ok(TableSink::Raw(ProfiledFile::new(
+            file,
+            Arc::clone(values),
+            throttle.clone(),
+            Arc::clone(bytes_acked),
+        )))
     }
 
     fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
@@ -464,6 +477,17 @@ impl ParallelWriters {
     /// Stage a statement for its table, appending `suffix` (e.g. `b";"`) and a
     /// newline, shipping a chunk once the table's buffer crosses the threshold.
     pub fn write(&mut self, table_name: &str, stmt: &[u8], suffix: &[u8]) {
+        self.write_parts(table_name, stmt, suffix, true);
+    }
+
+    /// Stage raw bytes for `table_name` without appending a newline. Used for
+    /// streaming multi-chunk blocks (such as PostgreSQL `COPY` data) without
+    /// inserting spurious blank lines between chunks.
+    pub fn write_raw(&mut self, table_name: &str, data: &[u8]) {
+        self.write_parts(table_name, data, b"", false);
+    }
+
+    fn write_parts(&mut self, table_name: &str, stmt: &[u8], suffix: &[u8], newline: bool) {
         let arc = match self.intern.get(table_name) {
             Some(a) => Arc::clone(a),
             None => {
@@ -477,8 +501,10 @@ impl ParallelWriters {
         let buf = self.stage.entry(Arc::clone(&arc)).or_default();
         buf.extend_from_slice(stmt);
         buf.extend_from_slice(suffix);
-        buf.push(b'\n');
-        self.staged_bytes += stmt.len() + suffix.len() + 1;
+        if newline {
+            buf.push(b'\n');
+        }
+        self.staged_bytes += stmt.len() + suffix.len() + usize::from(newline);
         if buf.len() >= flush_chunk {
             let data = std::mem::take(buf);
             self.staged_bytes -= data.len();
@@ -573,6 +599,13 @@ fn shard_index(table: &str, n: usize) -> usize {
     (fnv1a(table) % n as u64) as usize
 }
 
+/// Maximum open uncompressed file descriptors kept simultaneously per writer
+/// thread. With 4-8 writers this stays well below macOS's default `ulimit -n`
+/// of 256 so splitting dumps with hundreds or thousands of tables never fails
+/// with `EMFILE`. Evicted files are flushed and reopened in append mode if
+/// further chunks arrive for the same table.
+const MAX_OPEN_RAW_SINKS_PER_WRITER: usize = 24;
+
 #[allow(clippy::too_many_arguments)]
 fn writer_loop(
     rx: Receiver<Chunk>,
@@ -587,33 +620,59 @@ fn writer_loop(
     // Chunks arrive pre-batched at the profile's flush size; the ProfiledFile
     // beneath each sink coalesces them further up to the profile's file_buf.
     let mut sinks: AHashMap<Arc<str>, TableSink> = AHashMap::new();
+    // For uncompressed output, remember each table's claimed path and open
+    // order so we can evict old descriptors and reopen in append mode.
+    let mut claimed_paths: AHashMap<Arc<str>, PathBuf> = AHashMap::new();
+    let mut open_order: VecDeque<Arc<str>> = VecDeque::new();
     let mut first_err: Option<std::io::Error> = None;
 
     for chunk in rx {
         if first_err.is_some() {
             continue; // keep draining so the producer never blocks
         }
-        let sink = match sinks.entry(Arc::clone(&chunk.table)) {
-            Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => {
-                match TableSink::create(
-                    &output_dir,
-                    &chunk.table,
-                    format,
-                    &values,
-                    &throttle,
-                    &bytes_acked,
-                    &reserved_names,
-                ) {
-                    Ok(s) => e.insert(s),
-                    Err(err) => {
-                        error_flag.store(true, Ordering::Relaxed);
-                        first_err = Some(err);
-                        continue;
+        if !sinks.contains_key(&chunk.table) {
+            if format == Compression::None && sinks.len() >= MAX_OPEN_RAW_SINKS_PER_WRITER {
+                if let Some(evict_key) = open_order.pop_front() {
+                    if let Some(evicted) = sinks.remove(&evict_key) {
+                        if let Err(err) = evicted.finish() {
+                            error_flag.store(true, Ordering::Relaxed);
+                            first_err = Some(err);
+                            continue;
+                        }
                     }
                 }
             }
-        };
+
+            let created = if let Some(path) = claimed_paths.get(&chunk.table) {
+                TableSink::reopen_raw(path, &values, &throttle, &bytes_acked)
+            } else {
+                let filename =
+                    claim_table_filename(&chunk.table, format.output_extension(), &reserved_names);
+                let path = output_dir.join(filename);
+                let res = TableSink::create_at(&path, format, &values, &throttle, &bytes_acked);
+                if res.is_ok() && format == Compression::None {
+                    claimed_paths.insert(Arc::clone(&chunk.table), path);
+                }
+                res
+            };
+
+            match created {
+                Ok(s) => {
+                    sinks.insert(Arc::clone(&chunk.table), s);
+                    if format == Compression::None {
+                        open_order.push_back(Arc::clone(&chunk.table));
+                    }
+                }
+                Err(err) => {
+                    error_flag.store(true, Ordering::Relaxed);
+                    first_err = Some(err);
+                    continue;
+                }
+            }
+        }
+        let sink = sinks
+            .get_mut(&chunk.table)
+            .expect("sink was just inserted or already present");
         // `bytes_acked` is NOT counted here: this write may land in the
         // sink's coalescing buffer (or a compressor's internal state), and
         // counting buffered bytes as "written" would report RAM speed to the

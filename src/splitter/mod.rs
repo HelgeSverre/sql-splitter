@@ -472,29 +472,74 @@ impl Splitter {
             // return a PostgreSQL COPY data block. That way COPY rows whose
             // first line begins with SQL keywords (or whose `\.` sits at EOF
             // without a trailing newline) are always associated with their
-            // COPY header rather than misclassified.
-            let reading_copy_data = parser.in_copy_data();
+            // Stream PostgreSQL COPY data blocks in bounded chunks so multi-GB
+            // tables are never buffered whole in memory.
+            if parser.in_copy_data() {
+                const COPY_STREAM_CHUNK_BYTES: usize = 256 * 1024;
+                let Some((chunk, is_final)) = parser.read_copy_chunk(COPY_STREAM_CHUNK_BYTES)?
+                else {
+                    last_copy_table = None;
+                    continue;
+                };
+                let table_name = if is_final {
+                    last_copy_table.take()
+                } else {
+                    last_copy_table.clone()
+                };
+                let Some(table_name) = table_name else {
+                    continue;
+                };
+
+                if matches!(content_filter, ContentFilter::SchemaOnly) {
+                    continue;
+                }
+                if let Some(ref filter) = self.config.table_filter {
+                    if !filter.contains(&table_name) {
+                        continue;
+                    }
+                }
+
+                if !tables_seen.contains(&table_name) {
+                    tables_seen.insert(table_name.clone());
+                    stats.tables_found += 1;
+                    stats.table_names.push(table_name.clone());
+                }
+
+                if let Some(w) = writers.as_mut() {
+                    if is_final {
+                        w.write(&table_name, &chunk, b"");
+                    } else {
+                        w.write_raw(&table_name, &chunk);
+                    }
+                    if w.errored() {
+                        break;
+                    }
+                }
+
+                if is_final {
+                    stats.statements_processed += 1;
+                }
+                stats.bytes_processed += chunk.len() as u64;
+
+                if let (Some(driver), Some(w)) = (epoch_driver.as_mut(), writers.as_mut()) {
+                    driver.on_bytes(w, &mut stats);
+                }
+                continue;
+            }
+
             let Some(stmt) = parser.read_statement()? else {
                 break;
             };
 
-            let (stmt_type, table_name, is_copy_data) = if reading_copy_data {
-                if let Some(copy_table) = last_copy_table.take() {
-                    (StatementType::Copy, copy_table, true)
-                } else {
-                    continue;
-                }
+            let (stmt_type, table_name) =
+                Parser::<&[u8]>::parse_statement_with_dialect(&stmt, dialect);
+            if stmt_type == StatementType::Copy && parser.in_copy_data() {
+                last_copy_table = Some(table_name.clone());
             } else {
-                let (st, tbl) = Parser::<&[u8]>::parse_statement_with_dialect(&stmt, dialect);
-                if st == StatementType::Copy && parser.in_copy_data() {
-                    last_copy_table = Some(tbl.clone());
-                } else {
-                    last_copy_table = None;
-                }
-                (st, tbl, false)
-            };
+                last_copy_table = None;
+            }
 
-            if !is_copy_data && (stmt_type == StatementType::Unknown || table_name.is_empty()) {
+            if stmt_type == StatementType::Unknown || table_name.is_empty() {
                 continue;
             }
 
@@ -506,8 +551,8 @@ impl Splitter {
                     }
                 }
                 ContentFilter::DataOnly => {
-                    // For data-only, include INSERT, COPY, and COPY data blocks
-                    if !stmt_type.is_data() && !is_copy_data {
+                    // For data-only, include INSERT and COPY statements
+                    if !stmt_type.is_data() {
                         continue;
                     }
                 }

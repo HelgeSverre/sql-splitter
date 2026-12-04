@@ -14,7 +14,7 @@ pub use config::{
     DefaultShardClassifier, GlobalTableMode, ShardTableClassification, ShardYamlConfig,
 };
 
-use crate::parser::mysql_insert::{PkSet, PkValue, RowExtraction};
+use crate::parser::mysql_insert::{hash_pk_tuple, PkHashSet, PkValue, RowExtraction};
 use crate::parser::SqlDialect;
 use crate::schema::{SchemaGraph, TableId, TableSchema};
 use crate::transform_common::{
@@ -113,11 +113,11 @@ pub struct TableShardStats {
 struct TableRuntime {
     /// Table name
     name: String,
-    /// Primary key set for FK membership checks
-    pk_set: PkSet,
-    /// All primary keys present in the source, indexed only for strict FK
+    /// Primary key hash set for FK membership checks (8 bytes per key)
+    pk_set: PkHashSet,
+    /// All primary key hashes present in the source, indexed only for strict FK
     /// validation so cross-tenant exclusions are not reported as orphans.
-    source_pk_set: Option<PkSet>,
+    source_pk_set: Option<PkHashSet>,
     /// Rows seen count
     rows_seen: u64,
     /// Rows selected count
@@ -214,8 +214,8 @@ pub fn run(config: ShardConfig) -> anyhow::Result<ShardStats> {
             table.id,
             TableRuntime {
                 name: table.name.clone(),
-                pk_set: PkSet::default(),
-                source_pk_set: config.strict_fk.then(PkSet::default),
+                pk_set: PkHashSet::default(),
+                source_pk_set: config.strict_fk.then(PkHashSet::default),
                 rows_seen: 0,
                 rows_selected: 0,
                 skip,
@@ -355,7 +355,7 @@ pub fn run(config: ShardConfig) -> anyhow::Result<ShardStats> {
 
                 let runtime = runtimes.get_mut(&table_id).unwrap();
                 if let Some(pk) = row.pk() {
-                    runtime.pk_set.insert(pk.clone());
+                    runtime.pk_set.insert(hash_pk_tuple(pk));
                 }
 
                 // Spill the selected row to a temp file (bounded memory)
@@ -432,7 +432,7 @@ fn index_source_primary_keys(
             continue;
         }
 
-        let mut source_pk_set = PkSet::default();
+        let mut source_pk_set = PkHashSet::default();
         for_each_data_row(
             &table_file,
             table_schema,
@@ -440,7 +440,7 @@ fn index_source_primary_keys(
             RowExtraction::PkFk,
             |row| {
                 if let Some(pk) = row.pk() {
-                    source_pk_set.insert(pk.clone());
+                    source_pk_set.insert(hash_pk_tuple(pk));
                 }
                 Ok(RowFlow::Continue)
             },
@@ -476,7 +476,7 @@ fn has_source_fk_orphan(
         parent_runtime
             .source_pk_set
             .as_ref()
-            .is_some_and(|source_keys| !source_keys.contains(fk_tuple))
+            .is_some_and(|source_keys| !source_keys.contains(&hash_pk_tuple(fk_tuple)))
     })
 }
 
@@ -736,7 +736,7 @@ fn should_include_row(
                             ) {
                                 continue;
                             }
-                            if parent_runtime.pk_set.contains(fk_tuple) {
+                            if parent_runtime.pk_set.contains(&hash_pk_tuple(fk_tuple)) {
                                 return true;
                             }
                         }
@@ -758,7 +758,7 @@ fn should_include_row(
                             ) {
                                 continue;
                             }
-                            if parent_runtime.pk_set.contains(fk_tuple) {
+                            if parent_runtime.pk_set.contains(&hash_pk_tuple(fk_tuple)) {
                                 return true;
                             }
                         }
