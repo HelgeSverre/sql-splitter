@@ -4,6 +4,10 @@ import path from 'node:path';
 
 const schemasDir = path.join(process.cwd(), 'public/schemas');
 const files = fs.readdirSync(schemasDir).filter(f => f.endsWith('.schema.json')).sort();
+const title = 'JSON Schemas - sql-splitter';
+const description = 'JSON Schema files (draft 2020-12) for the --json output of sql-splitter commands, for validating output and generating types.';
+const canonical = new URL(Astro.url.pathname, Astro.site).toString();
+const image = new URL('/og-image.png', Astro.site).toString();
 ---
 
 <!DOCTYPE html>
@@ -11,7 +15,18 @@ const files = fs.readdirSync(schemasDir).filter(f => f.endsWith('.schema.json'))
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>JSON Schemas - sql-splitter</title>
+  <title>{title}</title>
+  <meta name="description" content={description}>
+  <link rel="canonical" href={canonical}>
+  <meta property="og:type" content="website">
+  <meta property="og:title" content={title}>
+  <meta property="og:description" content={description}>
+  <meta property="og:url" content={canonical}>
+  <meta property="og:image" content={image}>
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content={title}>
+  <meta name="twitter:description" content={description}>
+  <meta name="twitter:image" content={image}>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -71,7 +86,11 @@ const files = fs.readdirSync(schemasDir).filter(f => f.endsWith('.schema.json'))
 <body>
   <div class="container">
     <h1>JSON Schemas</h1>
-    <p>JSON output schemas for sql-splitter commands.</p>
+    <p>
+      JSON Schema files (draft 2020-12) for the machine-readable output of sql-splitter commands.
+      Most commands print it with <code>--json</code>; <code>query</code> uses <code>--format json</code>.
+      Use the schemas to validate that output in scripts and CI, or to generate types for code that reads it.
+    </p>
     <ul>
       {files.map(file => (
         <li><a href={`/schemas/${file}`}>{file}</a></li>

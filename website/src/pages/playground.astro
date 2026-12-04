@@ -9,6 +9,7 @@ import BaseLayout from '../layouts/BaseLayout.astro';
   <div class="playground" x-data="playground" x-cloak>
     <div class="pg-topbar">
       <div class="pg-title-group">
+        <h1 class="pg-heading">SQL dump playground</h1>
         <div class="pg-file-info">
           <template x-if="fileName">
             <span>
@@ -1121,6 +1122,15 @@ import BaseLayout from '../layouts/BaseLayout.astro';
 <style>
   [x-cloak] {
     display: none !important;
+  }
+
+  .pg-heading {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
 
   /* App mode: the page never scrolls; panels scroll internally */

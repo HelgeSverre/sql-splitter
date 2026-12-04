@@ -1,8 +1,42 @@
 ---
+import { SQL_SPLITTER_VERSION } from "astro:env/server";
 import BaseLayout from '../layouts/BaseLayout.astro';
+
+const home = new URL("/", Astro.site).toString();
+const organization = { "@id": `${home}#organization` };
+const structuredData = {
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "Organization",
+      ...organization,
+      name: "sql-splitter",
+      url: home,
+      logo: new URL("/favicon-192.png", Astro.site).toString(),
+      sameAs: ["https://github.com/helgesverre/sql-splitter", "https://crates.io/crates/sql-splitter"],
+      founder: { "@type": "Person", name: "Helge Sverre", url: "https://github.com/helgesverre" },
+    },
+    { "@type": "WebSite", "@id": `${home}#website`, name: "sql-splitter", url: home, publisher: organization },
+    {
+      "@type": "SoftwareApplication",
+      name: "sql-splitter",
+      description:
+        "A Rust CLI that splits, merges, converts, validates, samples, shards, diffs, redacts, and queries SQL dump files, and generates synthetic data. MySQL, PostgreSQL, SQLite, and MSSQL.",
+      url: home,
+      applicationCategory: "DeveloperApplication",
+      operatingSystem: "macOS, Linux, Windows",
+      softwareVersion: SQL_SPLITTER_VERSION,
+      downloadUrl: "https://github.com/helgesverre/sql-splitter/releases",
+      license: "https://opensource.org/licenses/MIT",
+      offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
+      publisher: organization,
+    },
+  ],
+};
 ---
 
 <BaseLayout title="sql-splitter - High-Performance SQL Dump Toolkit in Rust">
+  <script is:inline type="application/ld+json" slot="head" set:html={JSON.stringify(structuredData)} />
   <!-- Hero -->
   <section class="hero">
     <h1>

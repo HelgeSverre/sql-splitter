@@ -2,6 +2,7 @@
   "installCommand": "bun install",
   "buildCommand": "bun run build",
   "outputDirectory": "dist",
+  "trailingSlash": true,
   "redirects": [
     {
       "source": "/docs",
@@ -9,7 +10,17 @@
       "permanent": false
     },
     {
+      "source": "/docs/",
+      "destination": "/getting-started/",
+      "permanent": false
+    },
+    {
       "source": "/docs/:path*",
+      "destination": "/getting-started/",
+      "permanent": false
+    },
+    {
+      "source": "/docs/:path*/",
       "destination": "/getting-started/",
       "permanent": false
     },

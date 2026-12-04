@@ -5,6 +5,7 @@ interface Props {
 }
 
 const { title, description = 'High-performance SQL dump toolkit. Split, merge, convert, validate, sample, shard, diff, redact, query, and generate synthetic data from SQL files at ~1 GB/s.' } = Astro.props;
+const canonical = new URL(Astro.url.pathname, Astro.site).toString();
 ---
 
 <!DOCTYPE html>
@@ -14,12 +15,13 @@ const { title, description = 'High-performance SQL dump toolkit. Split, merge, c
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>{title}</title>
   <meta name="description" content={description}>
+  <link rel="canonical" href={canonical}>
 
   <!-- OpenGraph -->
   <meta property="og:type" content="website">
   <meta property="og:title" content={title}>
   <meta property="og:description" content={description}>
-  <meta property="og:url" content="https://sql-splitter.dev">
+  <meta property="og:url" content={canonical}>
   <meta property="og:image" content="https://sql-splitter.dev/og-image.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
@@ -50,6 +52,7 @@ const { title, description = 'High-performance SQL dump toolkit. Split, merge, c
   <!-- Theme Color -->
   <meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)">
   <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <slot name="head" />
 
   <style is:global>
     *, *::before, *::after {
