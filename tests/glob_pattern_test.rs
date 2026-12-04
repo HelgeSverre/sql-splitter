@@ -13,12 +13,8 @@ use std::path::PathBuf;
 use std::process::Command;
 use tempfile::TempDir;
 
-fn binary_path() -> PathBuf {
-    let mut path = std::env::current_exe().unwrap();
-    path.pop(); // Remove test binary name
-    path.pop(); // Remove deps
-    path.push("sql-splitter");
-    path
+fn binary_path() -> &'static str {
+    env!("CARGO_BIN_EXE_sql-splitter")
 }
 
 fn create_sql_file(dir: &std::path::Path, name: &str, content: &str) -> PathBuf {
